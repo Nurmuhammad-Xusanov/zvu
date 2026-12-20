@@ -2,7 +2,7 @@
 
 A small Yandex Music client for the terminal, written in Rust. Plays audio natively with `rodio` + `symphonia` (no external player needed) and uses `cava` for the spectrum visualizer.
 
-I built this because I wanted something fast and low on RAM that blends into both pure-black (`vantablack`) and light (`white`) terminal themes without visual clutter.
+There's also a lightweight Android app in [`android/`](android/) built with Kotlin, Compose, and Media3. It's around 3 MB installed and skips all the ads, clips, and extra SDKs the official app drags along.
 
 ![zvu dark](assets/zvu-dark.png)
 
@@ -34,19 +34,48 @@ cargo build --release
 cp target/release/zvu ~/.local/bin/
 ```
 
+## Android app
+
+The Android client targets Android 16 (API 36, `minSdk 26`) and keeps memory usage low by streaming audio with a 4 MB buffer, sharing a single OkHttp pool, and caching covers as `RGB_565` with a 6 MB cap.
+
+What's in it:
+- My Wave with a smooth circular visualizer around the play button, plus Liked, Playlists, Search, and Queue.
+- Synced LRC lyrics (tap any line to jump to it).
+- Gestures: swipe left/right on the cover or mini player for next/previous, swipe down on Now Playing to collapse it.
+- Background playback with lock-screen, Bluetooth, and status bar controls.
+- Adaptive, Vantablack, and White themes, plus `320k` / `192k` / `128k` quality options.
+- No analytics, no ads, `allowBackup="false"`.
+
+### Download
+
+Grab the latest APK from [Releases](https://github.com/Nurmuhammad-Xusanov/zvu/releases/latest) (`zvu-v0.1.0.apk`, ~3.1 MB) or install it with `adb`:
+
+```bash
+adb install -r zvu-v0.1.0.apk
+```
+
+### Build from source
+
+```bash
+cd android
+./gradlew assembleRelease
+```
+
+The signed APK ends up at `android/app/build/outputs/apk/release/app-release.apk`.
+
 ## Token setup
 
-On first launch `zvu` will ask for your Yandex Music OAuth token and save it to `~/.config/zvu/config.toml`. You can also pass it via `YANDEX_MUSIC_TOKEN` in your environment.
+On first launch `zvu` will ask for your Yandex Music OAuth token and save it to `~/.config/zvu/config.toml` (or app preferences on Android). On desktop you can also pass it via `YANDEX_MUSIC_TOKEN` in your environment.
 
 To grab a token:
 
 1. Log into Yandex in your browser and open:
    `https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d`
-2. Approve access and copy the `access_token=...` value from the redirect URL.
+2. Approve access and copy the `access_token=...` value (or paste the whole redirect URL on Android).
 
 ## Controls
 
-Press `h` inside the app anytime to open the controls overlay.
+Press `h` inside the desktop app anytime to open the controls overlay.
 
 | Key | Action |
 | --- | --- |
