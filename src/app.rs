@@ -1,6 +1,6 @@
 use crate::cava::CavaStream;
 use crate::config::AppConfig;
-use crate::player::{MpvPlayer, PlayerEvent};
+use crate::player::{AudioPlayer, PlayerEvent};
 use crate::yandex::{LyricLine, Playlist, Track, YandexClient};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -132,7 +132,7 @@ pub enum AsyncMsg {
 pub struct App {
     pub config: AppConfig,
     pub client: Option<Arc<YandexClient>>,
-    pub player: MpvPlayer,
+    pub player: AudioPlayer,
     pub cava: CavaStream,
 
     pub active_tab: Tab,
@@ -178,7 +178,7 @@ impl App {
         player_tx: mpsc::UnboundedSender<PlayerEvent>,
         async_tx: mpsc::UnboundedSender<AsyncMsg>,
     ) -> Result<Self> {
-        let player = MpvPlayer::spawn(config.volume, player_tx).await?;
+        let player = AudioPlayer::spawn(config.volume, player_tx).await?;
         let cava = CavaStream::start(config.cava_bars);
 
         let input_mode = if config.token.is_empty() {

@@ -1,6 +1,6 @@
 # zvu
 
-A small Yandex Music client for the terminal, written in Rust. Uses `mpv` for audio playback and `cava` for the spectrum visualizer.
+A small Yandex Music client for the terminal, written in Rust. Plays audio natively with `rodio` + `symphonia` (no external player needed) and uses `cava` for the spectrum visualizer.
 
 I built this because I wanted something fast and low on RAM that blends into both pure-black (`vantablack`) and light (`white`) terminal themes without visual clutter.
 
@@ -11,7 +11,7 @@ I built this because I wanted something fast and low on RAM that blends into bot
 ## What it does
 
 - Streams **My Wave** (auto-fetches the next batch before the queue runs out), **Liked** tracks, **Playlists**, and **Search**.
-- Uses `mpv` over a Unix IPC socket for playback, seeking, and volume control.
+- Pure Rust audio playback (`rodio` + `symphonia` for MP3/AAC/FLAC/OGG) with seeking and volume control.
 - Embeds `cava` directly in the UI with 3 modes (bars with peak-hold, mirrored waveform, blocks).
 - Renders album covers via Sixel / Kitty graphics (falls back to half-blocks on terminals without pixel support).
 - Synced LRC lyrics with a fullscreen focus mode (`z`).
@@ -20,8 +20,8 @@ I built this because I wanted something fast and low on RAM that blends into bot
 
 ## Requirements
 
-- `mpv`
 - `cava`
+- `alsa-lib` headers (`alsa-lib` on Arch, `libasound2-dev` on Debian/Ubuntu)
 - `rustc` and `cargo` to build from source
 - A terminal with Sixel or Kitty graphics support (like `foot`, `kitty`, or `ghostty`) if you want crisp album art
 

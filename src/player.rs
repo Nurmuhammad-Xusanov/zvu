@@ -1,12 +1,11 @@
-use anyhow::{Context, Result};
-use serde_json::{json, Value};
-use std::path::PathBuf;
-use std::process::Stdio;
+use anyhow::Result;
+use rodio::{Decoder, OutputStream, Sink, Source};
+use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
 
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
@@ -19,172 +18,205 @@ pub enum PlayerEvent {
     Error(String),
 }
 
-pub struct MpvPlayer {
-    child: Child,
-    socket_path: PathBuf,
-    writer: Arc<Mutex<Option<tokio::net::unix::OwnedWriteHalf>>>,
+enum PlayerCmd {
+    LoadBytes { gen: u64, bytes: Vec<u8> },
+    SetPause(bool),
+    SeekRelative(f64),
+    SetVolume(f64),
+    Stop,
 }
 
-impl MpvPlayer {
-    pub async fn spawn(initial_volume: f64, event_tx: mpsc::UnboundedSender<PlayerEvent>) -> Result<Self> {
-        let pid = std::process::id();
-        let socket_path = PathBuf::from(format!("/tmp/zvu-mpv-{pid}.sock"));
-        let _ = std::fs::remove_file(&socket_path);
+pub struct AudioPlayer {
+    cmd_tx: std_mpsc::Sender<PlayerCmd>,
+    http: reqwest::Client,
+    generation: Arc<AtomicU64>,
+}
 
-        let mut cmd = Command::new("mpv");
-        cmd.arg("--no-video")
-            .arg("--really-quiet")
-            .arg("--idle=yes")
-            .arg("--audio-display=no")
-            .arg(format!("--volume={initial_volume}"))
-            .arg(format!("--input-ipc-server={}", socket_path.display()))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+impl AudioPlayer {
+    pub async fn spawn(
+        initial_volume: f64,
+        event_tx: mpsc::UnboundedSender<PlayerEvent>,
+    ) -> Result<Self> {
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<PlayerCmd>();
+        let generation = Arc::new(AtomicU64::new(0));
+        let gen_thread = generation.clone();
 
-        let child = cmd.spawn().context("Failed to spawn mpv (is mpv installed?)")?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()?;
 
-        // Wait briefly for mpv to create the IPC socket
-        let mut stream = None;
-        for _ in 0..30 {
-            if socket_path.exists() {
-                if let Ok(s) = UnixStream::connect(&socket_path).await {
-                    stream = Some(s);
-                    break;
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        }
-
-        let stream = stream.context("Timed out waiting for mpv IPC socket")?;
-        let (read_half, write_half) = stream.into_split();
-        let writer = Arc::new(Mutex::new(Some(write_half)));
-
-        // Observe playback properties for instant, zero-polling updates
-        {
-            let mut guard = writer.lock().await;
-            if let Some(w) = guard.as_mut() {
-                let init_cmds = concat!(
-                    "{\"command\":[\"observe_property\",1,\"time-pos\"]}\n",
-                    "{\"command\":[\"observe_property\",2,\"duration\"]}\n",
-                    "{\"command\":[\"observe_property\",3,\"pause\"]}\n"
-                );
-                let _ = w.write_all(init_cmds.as_bytes()).await;
-            }
-        }
-
-        // Background reader task for mpv events
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(read_half).lines();
-            let mut pos_secs = 0.0_f64;
-            let mut duration_secs = 0.0_f64;
-            let mut paused = false;
-
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(val) = serde_json::from_str::<Value>(&line) else {
-                    continue;
+        std::thread::Builder::new()
+            .name("zvu-audio".to_string())
+            .spawn(move || {
+                let Ok((_stream, stream_handle)) = OutputStream::try_default() else {
+                    let _ = event_tx.send(PlayerEvent::Error(
+                        "Failed to open audio output device".to_string(),
+                    ));
+                    return;
                 };
-                if let Some(event) = val.get("event").and_then(|e| e.as_str()) {
-                    match event {
-                        "property-change" => {
-                            let name = val.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                            match name {
-                                "time-pos" => {
-                                    if let Some(v) = val.get("data").and_then(|d| d.as_f64()) {
-                                        pos_secs = v;
-                                        let _ = event_tx.send(PlayerEvent::Progress {
-                                            pos_secs,
-                                            duration_secs,
-                                            paused,
-                                        });
+
+                let mut sink: Option<Sink> = None;
+                let mut volume = (initial_volume.clamp(0.0, 130.0) / 100.0) as f32;
+                let mut paused = false;
+                let mut track_duration_secs = 0.0_f64;
+                let mut playing_track = false;
+
+                loop {
+                    match cmd_rx.recv_timeout(Duration::from_millis(180)) {
+                        Ok(cmd) => match cmd {
+                            PlayerCmd::LoadBytes { gen, bytes } => {
+                                if gen != gen_thread.load(Ordering::SeqCst) {
+                                    continue;
+                                }
+                                if let Some(old) = sink.take() {
+                                    old.stop();
+                                }
+                                match Decoder::new(Cursor::new(bytes)) {
+                                    Ok(source) => {
+                                        track_duration_secs = source
+                                            .total_duration()
+                                            .map(|d| d.as_secs_f64())
+                                            .unwrap_or(0.0);
+                                        match Sink::try_new(&stream_handle) {
+                                            Ok(new_sink) => {
+                                                new_sink.set_volume(volume);
+                                                new_sink.append(source);
+                                                paused = false;
+                                                playing_track = true;
+                                                sink = Some(new_sink);
+                                                let _ = event_tx.send(PlayerEvent::Progress {
+                                                    pos_secs: 0.0,
+                                                    duration_secs: track_duration_secs,
+                                                    paused: false,
+                                                });
+                                            }
+                                            Err(e) => {
+                                                playing_track = false;
+                                                let _ = event_tx.send(PlayerEvent::Error(format!(
+                                                    "Audio sink error: {e}"
+                                                )));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        playing_track = false;
+                                        let _ = event_tx.send(PlayerEvent::Error(format!(
+                                            "Decode error: {e}"
+                                        )));
                                     }
                                 }
-                                "duration" => {
-                                    if let Some(v) = val.get("data").and_then(|d| d.as_f64()) {
-                                        duration_secs = v;
-                                        let _ = event_tx.send(PlayerEvent::Progress {
-                                            pos_secs,
-                                            duration_secs,
-                                            paused,
-                                        });
-                                    }
-                                }
-                                "pause" => {
-                                    if let Some(v) = val.get("data").and_then(|d| d.as_bool()) {
-                                        paused = v;
-                                        let _ = event_tx.send(PlayerEvent::Progress {
-                                            pos_secs,
-                                            duration_secs,
-                                            paused,
-                                        });
-                                    }
-                                }
-                                _ => {}
                             }
-                        }
-                        "end-file" => {
-                            let reason = val.get("reason").and_then(|r| r.as_str()).unwrap_or("");
-                            if reason == "eof" {
+                            PlayerCmd::SetPause(p) => {
+                                paused = p;
+                                if let Some(s) = &sink {
+                                    if p {
+                                        s.pause();
+                                    } else {
+                                        s.play();
+                                    }
+                                    let _ = event_tx.send(PlayerEvent::Progress {
+                                        pos_secs: s.get_pos().as_secs_f64(),
+                                        duration_secs: track_duration_secs,
+                                        paused,
+                                    });
+                                }
+                            }
+                            PlayerCmd::SeekRelative(delta) => {
+                                if let Some(s) = &sink {
+                                    let cur = s.get_pos().as_secs_f64();
+                                    let target = (cur + delta).max(0.0);
+                                    let clamped = if track_duration_secs > 0.0 {
+                                        target.min((track_duration_secs - 0.5).max(0.0))
+                                    } else {
+                                        target
+                                    };
+                                    let _ = s.try_seek(Duration::from_secs_f64(clamped));
+                                    let _ = event_tx.send(PlayerEvent::Progress {
+                                        pos_secs: s.get_pos().as_secs_f64(),
+                                        duration_secs: track_duration_secs,
+                                        paused,
+                                    });
+                                }
+                            }
+                            PlayerCmd::SetVolume(vol) => {
+                                volume = (vol.clamp(0.0, 130.0) / 100.0) as f32;
+                                if let Some(s) = &sink {
+                                    s.set_volume(volume);
+                                }
+                            }
+                            PlayerCmd::Stop => {
+                                playing_track = false;
+                                if let Some(old) = sink.take() {
+                                    old.stop();
+                                }
+                            }
+                        },
+                        Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+
+                    if playing_track {
+                        if let Some(s) = &sink {
+                            if s.empty() {
+                                playing_track = false;
+                                sink = None;
                                 let _ = event_tx.send(PlayerEvent::TrackEnded);
-                            } else if reason == "error" {
-                                let _ = event_tx.send(PlayerEvent::Error(
-                                    "mpv playback error".to_string(),
-                                ));
+                            } else if !paused {
+                                let _ = event_tx.send(PlayerEvent::Progress {
+                                    pos_secs: s.get_pos().as_secs_f64(),
+                                    duration_secs: track_duration_secs,
+                                    paused,
+                                });
                             }
                         }
-                        _ => {}
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            cmd_tx,
+            http,
+            generation,
+        })
+    }
+
+    pub async fn play_url(&self, url: &str) {
+        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.cmd_tx.send(PlayerCmd::Stop);
+
+        let http = self.http.clone();
+        let url = url.to_string();
+        let cmd_tx = self.cmd_tx.clone();
+        let gen_ref = self.generation.clone();
+
+        tokio::spawn(async move {
+            if let Ok(resp) = http.get(&url).send().await {
+                if let Ok(bytes) = resp.bytes().await {
+                    if gen == gen_ref.load(Ordering::SeqCst) {
+                        let _ = cmd_tx.send(PlayerCmd::LoadBytes {
+                            gen,
+                            bytes: bytes.to_vec(),
+                        });
                     }
                 }
             }
         });
-
-        Ok(Self {
-            child,
-            socket_path,
-            writer,
-        })
-    }
-
-    async fn send_cmd(&self, cmd: Value) {
-        let mut line = serde_json::to_string(&cmd).unwrap_or_default();
-        line.push('\n');
-        let mut guard = self.writer.lock().await;
-        if let Some(w) = guard.as_mut() {
-            let _ = w.write_all(line.as_bytes()).await;
-        }
-    }
-
-    pub async fn play_url(&self, url: &str) {
-        self.send_cmd(json!({ "command": ["loadfile", url, "replace"] }))
-            .await;
-        self.send_cmd(json!({ "command": ["set_property", "pause", false] }))
-            .await;
     }
 
     pub async fn set_pause(&self, paused: bool) {
-        self.send_cmd(json!({ "command": ["set_property", "pause", paused] }))
-            .await;
+        let _ = self.cmd_tx.send(PlayerCmd::SetPause(paused));
     }
 
     pub async fn seek_relative(&self, secs: f64) {
-        self.send_cmd(json!({ "command": ["seek", secs, "relative"] }))
-            .await;
+        let _ = self.cmd_tx.send(PlayerCmd::SeekRelative(secs));
     }
 
     pub async fn set_volume(&self, volume: f64) {
-        let clamped = volume.clamp(0.0, 130.0);
-        self.send_cmd(json!({ "command": ["set_property", "volume", clamped] }))
-            .await;
+        let _ = self.cmd_tx.send(PlayerCmd::SetVolume(volume));
     }
 
     pub async fn stop(&self) {
-        self.send_cmd(json!({ "command": ["stop"] })).await;
-    }
-}
-
-impl Drop for MpvPlayer {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-        let _ = std::fs::remove_file(&self.socket_path);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let _ = self.cmd_tx.send(PlayerCmd::Stop);
     }
 }
