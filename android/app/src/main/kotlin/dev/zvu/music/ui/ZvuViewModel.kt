@@ -13,11 +13,13 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import dev.zvu.music.data.AppPreferences
 import dev.zvu.music.data.AudioQuality
+import dev.zvu.music.data.DownloadResult
 import dev.zvu.music.data.LyricLine
 import dev.zvu.music.data.Playlist
 import dev.zvu.music.data.RepeatMode
 import dev.zvu.music.data.ThemeMode
 import dev.zvu.music.data.Track
+import dev.zvu.music.data.TrackDownloader
 import dev.zvu.music.data.VisualizerMode
 import dev.zvu.music.data.YandexMusicClient
 import dev.zvu.music.player.MediaTransportBridge
@@ -76,6 +78,9 @@ data class ZvuUiState(
     // Lyrics
     val lyrics: List<LyricLine> = emptyList(),
     val lyricsLoading: Boolean = false,
+    // Downloads
+    val downloadingIds: Set<String> = emptySet(),
+    val downloadedIds: Set<String> = emptySet(),
     // Overlays / status
     val statusMessage: String? = null,
     val showNowPlaying: Boolean = false,
@@ -712,6 +717,43 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setShowQueueSheet(show: Boolean) {
         _state.update { it.copy(showQueueSheet = show) }
+    }
+
+    fun downloadTrack(track: Track) {
+        val client = api ?: return
+        if (track.id in _state.value.downloadingIds) return
+        val quality = _state.value.audioQuality
+        val context = getApplication<Application>()
+
+        _state.update { it.copy(downloadingIds = it.downloadingIds + track.id) }
+        viewModelScope.launch {
+            val streamRes = client.getStreamUrl(track.id, quality)
+            val saveRes = streamRes.mapCatching { (url, label) ->
+                TrackDownloader.save(context, track, url, label).getOrThrow()
+            }
+            saveRes
+                .onSuccess { result ->
+                    val message = when (result) {
+                        is DownloadResult.Saved -> "Saved to Music/zvu/${result.displayName}"
+                        is DownloadResult.AlreadyExists -> "Already saved in Music/zvu/"
+                    }
+                    _state.update {
+                        it.copy(
+                            downloadingIds = it.downloadingIds - track.id,
+                            downloadedIds = it.downloadedIds + track.id,
+                            statusMessage = message,
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _state.update {
+                        it.copy(
+                            downloadingIds = it.downloadingIds - track.id,
+                            statusMessage = "Download failed: ${err.message}",
+                        )
+                    }
+                }
+        }
     }
 
     fun clearStatus() {

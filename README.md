@@ -41,6 +41,7 @@ The Android client targets Android 16 (API 36, `minSdk 26`) and keeps memory usa
 What's in it:
 - My Wave with a smooth circular visualizer around the play button, plus Liked, Playlists, Search, and Queue.
 - Synced LRC lyrics (tap any line to jump to it).
+- Save tracks directly to `Music/zvu/` via MediaStore (no storage permission needed on Android 10+).
 - Gestures: swipe left/right on the cover or mini player for next/previous, swipe down on Now Playing to collapse it.
 - Background playback with lock-screen, Bluetooth, and status bar controls.
 - Adaptive, Vantablack, and White themes, plus `320k` / `192k` / `128k` quality options.
@@ -48,10 +49,10 @@ What's in it:
 
 ### Download
 
-Grab the latest APK from [Releases](https://github.com/Nurmuhammad-Xusanov/zvu/releases/latest) (`zvu-v0.1.0.apk`, ~3.1 MB) or install it with `adb`:
+Grab the latest APK from [Releases](https://github.com/Nurmuhammad-Xusanov/zvu/releases/latest) (`zvu-v0.1.1.apk`, ~3.1 MB) or install it with `adb`:
 
 ```bash
-adb install -r zvu-v0.1.0.apk
+adb install -r zvu-v0.1.1.apk
 ```
 
 ### Build from source

@@ -49,6 +49,8 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -310,6 +312,8 @@ fun ZvuApp(viewModel: ZvuViewModel) {
                                 showLyrics = state.showLyricsInPlayer,
                                 lyrics = state.lyrics,
                                 lyricsLoading = state.lyricsLoading,
+                                isDownloading = track.id in state.downloadingIds,
+                                isDownloaded = track.id in state.downloadedIds,
                                 onDismiss = { viewModel.setShowNowPlaying(false) },
                                 onPlayPause = viewModel::togglePlayPause,
                                 onPrev = viewModel::playPrevious,
@@ -319,6 +323,7 @@ fun ZvuApp(viewModel: ZvuViewModel) {
                                 onToggleShuffle = viewModel::toggleShuffle,
                                 onCycleRepeat = viewModel::cycleRepeat,
                                 onToggleLyrics = viewModel::toggleLyricsInPlayer,
+                                onDownload = { viewModel.downloadTrack(track) },
                                 onOpenQueue = { viewModel.setShowQueueSheet(true) },
                             )
                         }
@@ -1274,6 +1279,8 @@ private fun NowPlayingOverlay(
     showLyrics: Boolean,
     lyrics: List<dev.zvu.music.data.LyricLine>,
     lyricsLoading: Boolean,
+    isDownloading: Boolean,
+    isDownloaded: Boolean,
     onDismiss: () -> Unit,
     onPlayPause: () -> Unit,
     onPrev: () -> Unit,
@@ -1283,6 +1290,7 @@ private fun NowPlayingOverlay(
     onToggleShuffle: () -> Unit,
     onCycleRepeat: () -> Unit,
     onToggleLyrics: () -> Unit,
+    onDownload: () -> Unit,
     onOpenQueue: () -> Unit,
 ) {
     var dragging by remember { mutableStateOf(false) }
@@ -1551,10 +1559,11 @@ private fun NowPlayingOverlay(
 
         Spacer(Modifier.height(10.dp))
 
-        // Bottom actions: Lyrics & Queue
+        // Bottom actions: Lyrics, Save, Queue
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             TextButton(onClick = onToggleLyrics) {
                 Icon(
@@ -1568,6 +1577,36 @@ private fun NowPlayingOverlay(
                 Text(
                     text = if (showLyrics) "Cover" else "Lyrics",
                     color = if (showLyrics) MaterialTheme.colorScheme.onBackground
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            TextButton(
+                onClick = onDownload,
+                enabled = !isDownloading,
+            ) {
+                if (isDownloading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(15.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (isDownloaded) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = if (isDownloaded) MaterialTheme.colorScheme.onBackground
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = when {
+                        isDownloading -> "Saving"
+                        isDownloaded -> "Saved"
+                        else -> "Save"
+                    },
+                    color = if (isDownloaded || isDownloading) MaterialTheme.colorScheme.onBackground
                     else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
