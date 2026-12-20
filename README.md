@@ -66,6 +66,8 @@ The signed APK ends up at `android/app/build/outputs/apk/release/app-release.apk
 
 ## Token setup
 
+You need an active Yandex Plus subscription for full track playback.
+
 On first launch `zvu` will ask for your Yandex Music OAuth token and save it to `~/.config/zvu/config.toml` (or app preferences on Android). On desktop you can also pass it via `YANDEX_MUSIC_TOKEN` in your environment.
 
 To grab a token:
