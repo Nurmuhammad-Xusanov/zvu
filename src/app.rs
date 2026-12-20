@@ -447,6 +447,7 @@ impl App {
                 let _ = self.config.save();
             }
             KeyCode::Char('f') => self.toggle_like_current(),
+            KeyCode::Char('d') => self.download_current_track(),
             KeyCode::Char('a') => self.enqueue_selected(),
             KeyCode::Char('s') => {
                 self.shuffle = !self.shuffle;
@@ -861,6 +862,73 @@ impl App {
                     tracks: batch.tracks,
                     append: true,
                 });
+            }
+        });
+    }
+
+    fn download_current_track(&mut self) {
+        let Some(client) = &self.client else { return };
+        let track = self.current_track.clone().or_else(|| {
+            let idx = self.list_state.selected()?;
+            self.visible_tracks().get(idx).copied().cloned()
+        });
+        let Some(track) = track else { return };
+
+        let quality = self.config.quality;
+        self.status_msg = format!("Downloading {}...", track.title);
+        let c = client.clone();
+        let tx = self.async_tx.clone();
+
+        tokio::spawn(async move {
+            let (url, quality_label) = match c.get_stream_url(&track.id, quality).await {
+                Ok(res) => res,
+                Err(e) => {
+                    let _ = tx.send(AsyncMsg::Status(format!("Download error: {e}")));
+                    return;
+                }
+            };
+            let bytes = match c.download_bytes(&url).await {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = tx.send(AsyncMsg::Status(format!("Download error: {e}")));
+                    return;
+                }
+            };
+
+            let ext = if quality_label.starts_with("FLAC") {
+                "flac"
+            } else if quality_label.starts_with("AAC") {
+                "m4a"
+            } else {
+                "mp3"
+            };
+            let base = dirs::audio_dir()
+                .or_else(dirs::download_dir)
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+                .join("zvu");
+            if let Err(e) = std::fs::create_dir_all(&base) {
+                let _ = tx.send(AsyncMsg::Status(format!("Folder error: {e}")));
+                return;
+            }
+            let raw_name = format!("{} - {}", track.artists, track.title);
+            let safe_name: String = raw_name
+                .chars()
+                .map(|ch| match ch {
+                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                    _ => ch,
+                })
+                .collect();
+            let path = base.join(format!("{}.{}", safe_name.trim(), ext));
+            match std::fs::write(&path, bytes) {
+                Ok(_) => {
+                    let _ = tx.send(AsyncMsg::Status(format!(
+                        "Saved ({quality_label}): {}",
+                        path.display()
+                    )));
+                }
+                Err(e) => {
+                    let _ = tx.send(AsyncMsg::Status(format!("Save error: {e}")));
+                }
             }
         });
     }

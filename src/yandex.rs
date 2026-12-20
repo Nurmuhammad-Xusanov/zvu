@@ -445,6 +445,18 @@ impl YandexClient {
         let img = image::load_from_memory(&bytes).ok()?;
         Some(round_image_corners(img, 24.0))
     }
+
+    pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let bytes = self
+            .http
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        Ok(bytes.to_vec())
+    }
 }
 
 fn round_image_corners(img: DynamicImage, radius: f32) -> DynamicImage {

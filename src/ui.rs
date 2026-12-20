@@ -757,6 +757,7 @@ fn draw_help_modal(frame: &mut Frame, app: &App, pal: &Palette, area: Rect) {
         row("S / x", "Shuffle Play current list (Liked / Playlist)"),
         row("s / r", "Toggle Shuffle / Cycle Repeat"),
         row("f", "Like / Unlike playing track"),
+        row("d", "Save playing/selected track to ~/Music/zvu"),
         row("a", "Add selected track to Queue"),
         row("/", "Search or Filter current list"),
         row("z / L", "Toggle Lyrics Focus mode"),

@@ -89,6 +89,7 @@ Press `h` inside the desktop app anytime to open the controls overlay.
 | `S` / `x` | Shuffle-play the current list |
 | `s` / `r` | Toggle shuffle / cycle repeat |
 | `f` | Like or unlike the current track |
+| `d` | Save current/selected track to `~/Music/zvu` |
 | `a` | Add selected track to queue |
 | `/` | Search or filter the current list |
 | `z` / `L` | Toggle lyrics focus mode |
