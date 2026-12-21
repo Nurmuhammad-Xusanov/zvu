@@ -1,6 +1,7 @@
 mod app;
 mod cava;
 mod config;
+mod mpris;
 mod player;
 mod theme;
 mod ui;
@@ -45,7 +46,9 @@ async fn main() -> Result<()> {
 
     let (player_tx, mut player_rx) = mpsc::unbounded_channel::<PlayerEvent>();
     let (async_tx, mut async_rx) = mpsc::unbounded_channel::<AsyncMsg>();
+    let (mpris_tx, mut mpris_rx) = mpsc::unbounded_channel::<mpris::MprisCmd>();
 
+    let mut mpris = mpris::MprisServer::start(mpris_tx).await;
     let mut app = App::new(cfg, picker, player_tx, async_tx).await?;
 
     let mut stdout = io::stdout();
@@ -58,6 +61,9 @@ async fn main() -> Result<()> {
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
 
     loop {
+        if let Some(m) = &mut mpris {
+            m.update(app.mpris_snapshot()).await;
+        }
         terminal.draw(|f| ui::draw(f, &mut app))?;
 
         if app.should_quit {
@@ -74,6 +80,9 @@ async fn main() -> Result<()> {
                         _ => {}
                     }
                 }
+            }
+            Some(cmd) = mpris_rx.recv() => {
+                app.handle_mpris_cmd(cmd).await;
             }
             Some(msg) = async_rx.recv() => {
                 app.handle_async_msg(msg).await;

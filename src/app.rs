@@ -1,5 +1,6 @@
 use crate::cava::CavaStream;
 use crate::config::AppConfig;
+use crate::mpris::{MprisCmd, MprisSnapshot};
 use crate::player::{AudioPlayer, PlayerEvent};
 use crate::yandex::{LyricLine, Playlist, Track, YandexClient};
 use anyhow::Result;
@@ -105,6 +106,7 @@ pub enum AsyncMsg {
         tracks: Vec<Track>,
         append: bool,
     },
+    WaveError(String),
     LikedLoaded(Vec<Track>),
     PlaylistsLoaded(Vec<Playlist>),
     PlaylistTracksLoaded(Vec<Track>),
@@ -142,6 +144,7 @@ pub struct App {
 
     pub wave_tracks: Vec<Track>,
     pub wave_batch_id: String,
+    pub wave_fetching: bool,
     pub liked_tracks: Vec<Track>,
     pub playlists: Vec<Playlist>,
     pub active_playlist_tracks: Option<Vec<Track>>,
@@ -201,6 +204,7 @@ impl App {
             filter_query: String::new(),
             wave_tracks: Vec::new(),
             wave_batch_id: String::new(),
+            wave_fetching: false,
             liked_tracks: Vec::new(),
             playlists: Vec::new(),
             active_playlist_tracks: None,
@@ -772,8 +776,28 @@ impl App {
     }
 
     pub async fn play_next(&mut self) {
+        self.play_next_with_reason("skip").await;
+    }
+
+    async fn play_next_with_reason(&mut self, feedback_event: &str) {
         if self.queue.is_empty() {
             return;
+        }
+
+        // Send rotor feedback for the track we are leaving in My Wave
+        if let (Some(client), Some(prev), true) = (
+            &self.client,
+            &self.current_track,
+            !self.wave_batch_id.is_empty(),
+        ) {
+            let c = client.clone();
+            let bid = self.wave_batch_id.clone();
+            let tid = prev.id.clone();
+            let played = self.pos_secs;
+            let ev = feedback_event.to_string();
+            tokio::spawn(async move {
+                c.send_rotor_feedback(&bid, &ev, &tid, played).await;
+            });
         }
 
         if self.repeat == RepeatMode::One {
@@ -783,21 +807,27 @@ impl App {
             }
         }
 
+        let cur = self.queue_index.unwrap_or(0);
         let next_idx = if self.shuffle && self.queue.len() > 1 {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .subsec_nanos() as usize;
-            now % self.queue.len()
-        } else {
-            let cur = self.queue_index.unwrap_or(0);
-            if cur + 1 < self.queue.len() {
-                cur + 1
-            } else if self.repeat == RepeatMode::All {
-                0
+            let candidate = now % self.queue.len();
+            if candidate == cur {
+                (candidate + 1) % self.queue.len()
             } else {
-                return;
+                candidate
             }
+        } else if cur + 1 < self.queue.len() {
+            cur + 1
+        } else if self.repeat == RepeatMode::All {
+            0
+        } else {
+            if self.active_tab == Tab::MyWave {
+                self.fetch_more_wave();
+            }
+            return;
         };
 
         self.queue_index = Some(next_idx);
@@ -805,7 +835,7 @@ impl App {
         self.start_track(track);
 
         // If we're near the end of My Wave, fetch more tracks seamlessly
-        if self.active_tab == Tab::MyWave && next_idx + 2 >= self.wave_tracks.len() {
+        if self.active_tab == Tab::MyWave && next_idx + 3 >= self.queue.len() {
             self.fetch_more_wave();
         }
     }
@@ -831,6 +861,7 @@ impl App {
 
     fn refresh_wave(&mut self) {
         let Some(client) = &self.client else { return };
+        self.wave_fetching = true;
         self.status_msg = "Refreshing My Wave...".to_string();
         let c = client.clone();
         let tx = self.async_tx.clone();
@@ -844,24 +875,37 @@ impl App {
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(AsyncMsg::Status(format!("Wave error: {e}")));
+                    let _ = tx.send(AsyncMsg::WaveError(format!("Wave error: {e}")));
                 }
             }
         });
     }
 
-    fn fetch_more_wave(&self) {
+    fn fetch_more_wave(&mut self) {
+        if self.wave_fetching {
+            return;
+        }
         let Some(client) = &self.client else { return };
-        let last_id = self.wave_tracks.last().map(|t| t.id.clone());
+        self.wave_fetching = true;
+        let last_id = self
+            .current_track
+            .as_ref()
+            .map(|t| t.id.clone())
+            .or_else(|| self.wave_tracks.last().map(|t| t.id.clone()));
         let c = client.clone();
         let tx = self.async_tx.clone();
         tokio::spawn(async move {
-            if let Ok(batch) = c.get_my_wave(last_id.as_deref()).await {
-                let _ = tx.send(AsyncMsg::WaveLoaded {
-                    batch_id: batch.batch_id,
-                    tracks: batch.tracks,
-                    append: true,
-                });
+            match c.get_my_wave(last_id.as_deref()).await {
+                Ok(batch) => {
+                    let _ = tx.send(AsyncMsg::WaveLoaded {
+                        batch_id: batch.batch_id,
+                        tracks: batch.tracks,
+                        append: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AsyncMsg::WaveError(format!("Wave error: {e}")));
+                }
             }
         });
     }
@@ -969,16 +1013,44 @@ impl App {
                 tracks,
                 append,
             } => {
+                self.wave_fetching = false;
                 self.wave_batch_id = batch_id;
                 if append {
-                    self.wave_tracks.extend(tracks.clone());
+                    let mut seen: std::collections::HashSet<String> = self
+                        .wave_tracks
+                        .iter()
+                        .map(|t| t.id.clone())
+                        .collect();
+                    let new_wave_tracks: Vec<Track> = tracks
+                        .into_iter()
+                        .filter(|t| seen.insert(t.id.clone()))
+                        .collect();
+                    self.wave_tracks.extend(new_wave_tracks.clone());
+
                     if self.active_tab == Tab::MyWave {
-                        self.queue.extend(tracks);
+                        let mut queue_seen: std::collections::HashSet<String> = self
+                            .queue
+                            .iter()
+                            .map(|t| t.id.clone())
+                            .collect();
+                        let new_queue_tracks: Vec<Track> = new_wave_tracks
+                            .into_iter()
+                            .filter(|t| queue_seen.insert(t.id.clone()))
+                            .collect();
+                        self.queue.extend(new_queue_tracks);
                     }
                 } else {
-                    self.wave_tracks = tracks;
+                    let mut seen = std::collections::HashSet::new();
+                    self.wave_tracks = tracks
+                        .into_iter()
+                        .filter(|t| seen.insert(t.id.clone()))
+                        .collect();
                     self.status_msg = "My Wave ready".to_string();
                 }
+            }
+            AsyncMsg::WaveError(msg) => {
+                self.wave_fetching = false;
+                self.status_msg = msg;
             }
             AsyncMsg::LikedLoaded(tracks) => {
                 self.liked_tracks = tracks;
@@ -1070,10 +1142,115 @@ impl App {
                 self.paused = paused;
             }
             PlayerEvent::TrackEnded => {
-                self.play_next().await;
+                self.play_next_with_reason("trackFinished").await;
             }
             PlayerEvent::Error(e) => {
                 self.status_msg = e;
+            }
+        }
+    }
+
+    pub fn mpris_snapshot(&self) -> MprisSnapshot {
+        let has_track = self.current_track.is_some();
+        let has_queue = !self.queue.is_empty();
+        let playback_status = if !has_track {
+            "Stopped"
+        } else if self.paused {
+            "Paused"
+        } else {
+            "Playing"
+        };
+        let loop_status = match self.repeat {
+            RepeatMode::Off => "None",
+            RepeatMode::All => "Playlist",
+            RepeatMode::One => "Track",
+        };
+        let (track_id, title, artist, album, art_url) = match &self.current_track {
+            Some(t) => (
+                Some(t.id.clone()),
+                t.title.clone(),
+                t.artists.clone(),
+                t.album.clone(),
+                t.cover_url.clone(),
+            ),
+            None => (None, String::new(), String::new(), String::new(), None),
+        };
+        MprisSnapshot {
+            playback_status,
+            loop_status,
+            shuffle: self.shuffle,
+            volume: (self.config.volume / 100.0).clamp(0.0, 1.3),
+            position_us: (self.pos_secs * 1_000_000.0).max(0.0) as i64,
+            can_go_next: has_queue || has_track,
+            can_go_previous: has_queue || has_track,
+            can_play: has_track,
+            can_pause: has_track,
+            can_seek: has_track && self.duration_secs > 0.0,
+            track_id,
+            title,
+            artist,
+            album,
+            art_url,
+            duration_us: (self.duration_secs * 1_000_000.0).max(0.0) as i64,
+        }
+    }
+
+    pub async fn handle_mpris_cmd(&mut self, cmd: MprisCmd) {
+        match cmd {
+            MprisCmd::Play => {
+                if self.current_track.is_some() {
+                    self.paused = false;
+                    self.player.set_pause(false).await;
+                }
+            }
+            MprisCmd::Pause => {
+                if self.current_track.is_some() {
+                    self.paused = true;
+                    self.player.set_pause(true).await;
+                }
+            }
+            MprisCmd::PlayPause => {
+                if self.current_track.is_some() {
+                    self.paused = !self.paused;
+                    self.player.set_pause(self.paused).await;
+                }
+            }
+            MprisCmd::Stop => {
+                self.paused = true;
+                self.player.stop().await;
+            }
+            MprisCmd::Next => {
+                self.play_next().await;
+            }
+            MprisCmd::Previous => {
+                self.play_prev().await;
+            }
+            MprisCmd::SeekRelative(secs) => {
+                self.player.seek_relative(secs).await;
+            }
+            MprisCmd::SetPosition(target_secs) => {
+                let delta = target_secs - self.pos_secs;
+                self.player.seek_relative(delta).await;
+            }
+            MprisCmd::SetVolume(vol) => {
+                self.config.volume = (vol * 100.0).clamp(0.0, 130.0);
+                self.player.set_volume(self.config.volume).await;
+                let _ = self.config.save();
+            }
+            MprisCmd::SetShuffle(s) => {
+                self.shuffle = s;
+                self.status_msg = format!("Shuffle: {}", if self.shuffle { "On" } else { "Off" });
+            }
+            MprisCmd::SetLoopStatus(status) => {
+                self.repeat = match status.as_str() {
+                    "Track" => RepeatMode::One,
+                    "Playlist" => RepeatMode::All,
+                    _ => RepeatMode::Off,
+                };
+                self.status_msg = format!("Repeat: {}", self.repeat.label());
+            }
+            MprisCmd::Quit => {
+                self.should_quit = true;
             }
         }
     }
