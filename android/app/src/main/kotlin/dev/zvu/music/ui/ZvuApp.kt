@@ -251,8 +251,7 @@ fun ZvuApp(viewModel: ZvuViewModel) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(innerPadding)
-                                .statusBarsPadding(),
+                                .padding(innerPadding),
                         ) {
                             val activeDetail = state.detailPage
                             if (activeDetail != null) {
