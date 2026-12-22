@@ -62,6 +62,15 @@ Grab the latest APK from [Releases](https://github.com/Nurmuhammad-Xusanov/zvu/r
 adb install -r zvu-v0.2.0.apk
 ```
 
+For automatic updates, add the GitHub repo URL to **Obtainium**.
+
+| Metric | Official Yandex Music | zvu v0.2.0 |
+| --- | --- | --- |
+| APK size | ~150+ MB | **3.1 MB** |
+| Cold launch | ~1–2 s | **~280 ms** |
+| App heap (Java + Native + Code) | ~250–500 MB | **~55 MB** |
+| Ads / clips / analytics SDKs | Yes | **None** |
+
 ### Build from source
 
 ```bash
