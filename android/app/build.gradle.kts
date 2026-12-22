@@ -34,6 +34,12 @@ android {
     shaders = false
   }
 
+  // Required by F-Droid / IzzyOnDroid reproducible builds (no Google signing metadata blob)
+  dependenciesInfo {
+    includeInApk = false
+    includeInBundle = false
+  }
+
   packaging {
     resources {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"

@@ -1,0 +1,1 @@
+Added Wave filters and dislike, Home feed, Playlist CRUD, History, private local MP3/FLAC import, Artist/Album pages, 10-band EQ, bass boost, crossfade, speed, sleep timer, Share Card, home widget, and full-screen cava-style visualizer.

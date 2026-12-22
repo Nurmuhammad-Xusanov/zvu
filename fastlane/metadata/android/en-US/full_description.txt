@@ -1,0 +1,18 @@
+Small, fast, ad-free Android client for Yandex Music.
+
+Built with Kotlin, Jetpack Compose, and Media3 with no ads, no analytics, and no extra bloat. Streams audio with a 4 MB buffer cap and caches covers as RGB_565 (6 MB limit) to keep memory usage low.
+
+Features:
+- My Wave with a circular visualizer, mood/activity/style/language filters, and dislike
+- Home feed (daily mixes, new releases, chart)
+- Liked tracks, Playlists (create, rename, delete, add tracks), History, Search (tracks, artists, albums, playlists), and Queue (reorder/remove)
+- Artist and Album pages with info and local listening time
+- Private local MP3/FLAC import with embedded cover art (visible only inside zvu)
+- Full-screen background cava-style visualizer (double-tap cover to toggle)
+- 10-band EQ (31 Hz to 16 kHz), bass boost, virtualizer, preamp, normalization, crossfade, playback speed (0.5x to 2x), and sleep timer
+- Synced LRC lyrics (tap any line to seek)
+- Save tracks directly to Music/zvu/ via MediaStore
+- Minimal Story Share Card with album art and monochrome 4x1 home screen widget
+- Adaptive, Vantablack, and White themes
+
+Requires an active Yandex Plus subscription for full track playback.
