@@ -644,7 +644,7 @@ fn draw_cava(frame: &mut Frame, app: &App, pal: &Palette, area: Rect) {
     }
 }
 
-fn draw_player_bar(frame: &mut Frame, app: &App, pal: &Palette, area: Rect) {
+fn draw_player_bar(frame: &mut Frame, app: &mut App, pal: &Palette, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -653,42 +653,25 @@ fn draw_player_bar(frame: &mut Frame, app: &App, pal: &Palette, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(22),
-            Constraint::Min(10),
-            Constraint::Length(34),
-        ])
-        .split(inner);
-
-    let icon = if app.paused { "⏸" } else { "▶" };
-    let time_str = format!(
-        " ⏮ {icon} ⏭  {} / {} ",
-        fmt_time(app.pos_secs),
-        fmt_time(app.duration_secs)
-    );
-    frame.render_widget(
-        Paragraph::new(Span::styled(time_str, pal.accent_style())),
-        chunks[0],
-    );
-
-    let bar_w = chunks[1].width as usize;
-    let ratio = if app.duration_secs > 0.0 {
-        (app.pos_secs / app.duration_secs).clamp(0.0, 1.0)
+    let icon = if app.current_track.is_some() && !app.paused {
+        "⏸"
     } else {
-        0.0
+        "▶"
     };
-    let filled = ((bar_w as f64) * ratio).round() as usize;
-    let empty = bar_w.saturating_sub(filled.saturating_add(1));
-    let bar_line = Line::from(vec![
-        Span::styled("━".repeat(filled), Style::default().fg(pal.bar_fill)),
-        Span::styled("●", pal.accent_style()),
-        Span::styled("─".repeat(empty), Style::default().fg(pal.bar_empty)),
-    ]);
-    frame.render_widget(Paragraph::new(bar_line), chunks[1]);
+    let show_time = inner.width >= 52;
+    let controls_str = format!(" ⏮ {icon} ⏭ ");
+    let time_part = if show_time {
+        format!(
+            " {} / {} ",
+            fmt_time(app.pos_secs),
+            fmt_time(app.duration_secs)
+        )
+    } else {
+        String::new()
+    };
+    let left_str = format!("{controls_str}{time_part}");
 
-    // Visual volume meter
+    // Responsive right-side info
     let vol_pct = app.config.volume.clamp(0.0, 100.0);
     let vol_blocks = ((vol_pct / 100.0) * 6.0).round() as usize;
     let vol_meter = format!(
@@ -698,14 +681,71 @@ fn draw_player_bar(frame: &mut Frame, app: &App, pal: &Palette, area: Rect) {
     );
     let shuf = if app.shuffle { "Shuf" } else { "----" };
     let rep = app.repeat.label();
-    let right_info = format!(
-        " {vol_meter} {:>3}% │ {shuf} │ {rep} ",
-        app.config.volume as u16
-    );
+    let right_info = if inner.width >= 72 {
+        format!(
+            " {vol_meter} {:>3}% │ {shuf} │ {rep} ",
+            app.config.volume as u16
+        )
+    } else if inner.width >= 44 {
+        format!(" {:>3}% │ {rep} ", app.config.volume as u16)
+    } else {
+        String::new()
+    };
+
+    let left_w = (left_str.width() as u16).min(inner.width);
+    let right_w = (right_info.width() as u16).min(inner.width.saturating_sub(left_w));
+
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(left_w),
+            Constraint::Min(0),
+            Constraint::Length(right_w),
+        ])
+        .split(inner);
+
+    // Record clickable hit-boxes for prev / play-pause / next / seek bar
+    let y = chunks[0].y;
+    let x0 = chunks[0].x;
+    let prev_w = ("⏮".width() as u16).max(1);
+    let icon_w = (icon.width() as u16).max(1);
+    let next_w = ("⏭".width() as u16).max(1);
+    let prev_x = x0.saturating_add(1);
+    let play_x = prev_x.saturating_add(prev_w).saturating_add(1);
+    let next_x = play_x.saturating_add(icon_w).saturating_add(1);
+    app.player_rects.prev = Rect::new(prev_x, y, prev_w, 1);
+    app.player_rects.play = Rect::new(play_x, y, icon_w, 1);
+    app.player_rects.next = Rect::new(next_x, y, next_w, 1);
+    app.player_rects.seek = chunks[1];
+
     frame.render_widget(
-        Paragraph::new(Span::styled(right_info, pal.muted_style())).alignment(Alignment::Right),
-        chunks[2],
+        Paragraph::new(Span::styled(left_str, pal.accent_style())),
+        chunks[0],
     );
+
+    let bar_w = chunks[1].width as usize;
+    if bar_w > 0 {
+        let ratio = if app.duration_secs > 0.0 {
+            (app.pos_secs / app.duration_secs).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let filled = ((bar_w.saturating_sub(1) as f64) * ratio).round() as usize;
+        let empty = bar_w.saturating_sub(filled.saturating_add(1));
+        let bar_line = Line::from(vec![
+            Span::styled("━".repeat(filled), Style::default().fg(pal.bar_fill)),
+            Span::styled("●", pal.accent_style()),
+            Span::styled("─".repeat(empty), Style::default().fg(pal.bar_empty)),
+        ]);
+        frame.render_widget(Paragraph::new(bar_line), chunks[1]);
+    }
+
+    if right_w > 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled(right_info, pal.muted_style())).alignment(Alignment::Right),
+            chunks[2],
+        );
+    }
 }
 
 fn draw_help_modal(frame: &mut Frame, app: &App, pal: &Palette, area: Rect) {

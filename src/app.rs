@@ -4,8 +4,9 @@ use crate::mpris::{MprisCmd, MprisSnapshot};
 use crate::player::{AudioPlayer, PlayerEvent};
 use crate::yandex::{LyricLine, Playlist, Track, YandexClient};
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use image::DynamicImage;
+use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::StatefulProtocol;
@@ -131,6 +132,25 @@ pub enum AsyncMsg {
     Status(String),
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlayerBarRects {
+    pub prev: Rect,
+    pub play: Rect,
+    pub next: Rect,
+    pub seek: Rect,
+}
+
+impl PlayerBarRects {
+    pub fn contains(rect: Rect, col: u16, row: u16) -> bool {
+        rect.width > 0
+            && rect.height > 0
+            && col >= rect.x
+            && col < rect.x.saturating_add(rect.width)
+            && row >= rect.y
+            && row < rect.y.saturating_add(rect.height)
+    }
+}
+
 pub struct App {
     pub config: AppConfig,
     pub client: Option<Arc<YandexClient>>,
@@ -170,6 +190,7 @@ pub struct App {
     pub spinner_tick: usize,
     pub status_msg: String,
     pub should_quit: bool,
+    pub player_rects: PlayerBarRects,
 
     pub async_tx: mpsc::UnboundedSender<AsyncMsg>,
 }
@@ -229,6 +250,7 @@ impl App {
             spinner_tick: 0,
             status_msg: "Connecting to Yandex Music...".to_string(),
             should_quit: false,
+            player_rects: PlayerBarRects::default(),
             async_tx,
         };
 
@@ -610,10 +632,35 @@ impl App {
         }
     }
 
-    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+    pub async fn handle_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
             MouseEventKind::ScrollDown => self.move_selection(2),
             MouseEventKind::ScrollUp => self.move_selection(-2),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let col = mouse.column;
+                let row = mouse.row;
+                if PlayerBarRects::contains(self.player_rects.prev, col, row) {
+                    self.play_prev().await;
+                } else if PlayerBarRects::contains(self.player_rects.play, col, row) {
+                    if self.current_track.is_some() {
+                        self.paused = !self.paused;
+                        self.player.set_pause(self.paused).await;
+                    } else {
+                        self.activate_selected().await;
+                    }
+                } else if PlayerBarRects::contains(self.player_rects.next, col, row) {
+                    self.play_next().await;
+                } else if PlayerBarRects::contains(self.player_rects.seek, col, row)
+                    && self.duration_secs > 0.0
+                {
+                    let denom = self.player_rects.seek.width.saturating_sub(1).max(1) as f64;
+                    let rel = col.saturating_sub(self.player_rects.seek.x) as f64;
+                    let ratio = (rel / denom).clamp(0.0, 1.0);
+                    let target = ratio * self.duration_secs;
+                    let delta = target - self.pos_secs;
+                    self.player.seek_relative(delta).await;
+                }
+            }
             _ => {}
         }
     }

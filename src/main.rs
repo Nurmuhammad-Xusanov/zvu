@@ -75,7 +75,7 @@ async fn main() -> Result<()> {
                 if let Some(Ok(ev)) = maybe_ev {
                     match ev {
                         Event::Key(key) => app.handle_key(key).await,
-                        Event::Mouse(mouse) => app.handle_mouse(mouse),
+                        Event::Mouse(mouse) => app.handle_mouse(mouse).await,
                         Event::Resize(_, _) => {}
                         _ => {}
                     }
