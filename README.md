@@ -84,13 +84,29 @@ The signed APK ends up at `android/app/build/outputs/apk/release/app-release.apk
 
 You need an active Yandex Plus subscription for full track playback.
 
-On first launch `zvu` will ask for your Yandex Music OAuth token and save it to `~/.config/zvu/config.toml` (or app preferences on Android). On desktop you can also pass it via `YANDEX_MUSIC_TOKEN` in your environment.
+### Android (easiest)
 
-To grab a token:
+1. Open **zvu** and tap **Open Yandex Login**.
+2. Log in to your Yandex account and tap **Allow** / **Authorize**.
+3. The browser will redirect to a page whose URL looks like:
+   ```text
+   https://music.yandex.ru/#access_token=y0_AgAAAA...&token_type=bearer...
+   ```
+4. Immediately tap the browser **address bar**, copy the **entire URL** (you do not need to trim it), go back to **zvu**, paste it into the token box, and tap **Connect**.
+   - `zvu` extracts `access_token=...` automatically.
+
+**If you can't copy it in time (common on mobile browsers):**
+- Some browsers reload or strip the `#access_token=...` part right after redirecting.
+- Turn on **Airplane mode** or quickly tap the **Stop (`X`)** button as soon as the address bar changes, then copy the URL.
+- Or copy it on a **PC/laptop browser** and send only the `y0_...` token to your phone (e.g., via Saved Messages in Telegram).
+- Make sure you're opening the link in a regular browser (Chrome, Firefox, Samsung Internet), not an in-app WebView like Telegram's built-in browser.
+
+### Desktop (Linux)
 
 1. Log into Yandex in your browser and open:
    `https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d`
-2. Approve access and copy the `access_token=...` value (or paste the whole redirect URL on Android).
+2. Approve access and copy the `access_token=...` value from the redirect URL.
+3. Paste it when `zvu` asks on first launch (saved to `~/.config/zvu/config.toml`), or pass it via `YANDEX_MUSIC_TOKEN` in your environment.
 
 ## Controls
 
