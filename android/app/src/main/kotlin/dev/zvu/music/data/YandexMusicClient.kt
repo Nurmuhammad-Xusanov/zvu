@@ -46,10 +46,39 @@ class YandexMusicClient(private val token: String) {
         }
     }
 
-    suspend fun getMyWave(queueTrackId: String? = null): Result<WaveBatch> = withContext(Dispatchers.IO) {
+    suspend fun applyWaveSettings(settings: WaveSettings): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
+            val form = FormBody.Builder().apply {
+                if (settings.mood != "Any") add("moodEnergy", settings.mood.lowercase())
+                if (settings.diversity != "Default") add("diversity", settings.diversity.lowercase())
+                if (settings.language != "Any") add("language", settings.language.lowercase())
+            }.build()
+            val req = apiRequest("$API_BASE/rotor/station/user:onyourwave/settings2")
+                .post(form)
+                .build()
+            http.newCall(req).execute().use { /* ignore if server skips optional params */ }
+        }
+    }
+
+    suspend fun getMyWave(
+        queueTrackId: String? = null,
+        settings: WaveSettings? = null,
+    ): Result<WaveBatch> = withContext(Dispatchers.IO) {
+        runCatching {
+            val stationId = when (settings?.activity) {
+                "Focus" -> "mood:calm"
+                "Workout" -> "activity:workout"
+                "Drive" -> "activity:driving"
+                else -> when (settings?.mood) {
+                    "Calm" -> "mood:calm"
+                    "Energetic" -> "mood:energetic"
+                    "Sad" -> "mood:sad"
+                    "Happy" -> "mood:happy"
+                    else -> "user:onyourwave"
+                }
+            }
             val url = buildString {
-                append("$API_BASE/rotor/station/user:onyourwave/tracks?settings2=true")
+                append("$API_BASE/rotor/station/$stationId/tracks?settings2=true")
                 if (!queueTrackId.isNullOrBlank()) {
                     append("&queue=$queueTrackId")
                 }
@@ -65,6 +94,95 @@ class YandexMusicClient(private val token: String) {
                 }
             }
             WaveBatch(batchId = batchId, tracks = tracks)
+        }
+    }
+
+    suspend fun dislikeTrack(trackId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val form = FormBody.Builder()
+                .add("track-ids", trackId)
+                .build()
+            val req = apiRequest("$API_BASE/users/$uid/dislikes/tracks/add-multiple")
+                .post(form)
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("Dislike failed (${resp.code})")
+            }
+        }
+    }
+
+    suspend fun getHomeFeed(): Result<HomeFeed> = withContext(Dispatchers.IO) {
+        runCatching {
+            val mixes = mutableListOf<DailyMix>()
+            val newReleases = mutableListOf<Track>()
+            val chartTracks = mutableListOf<Track>()
+
+            // 1. Personal daily mixes
+            runCatching {
+                val json = executeJson(
+                    apiRequest("$API_BASE/landing3?blocks=personalplaylists,chart").build(),
+                )
+                val blocks = json.getJSONObject("result").optJSONArray("blocks") ?: JSONArray()
+                for (i in 0 until blocks.length()) {
+                    val block = blocks.optJSONObject(i) ?: continue
+                    val type = block.optString("type")
+                    val entities = block.optJSONArray("entities") ?: continue
+                    if (type == "personal-playlists") {
+                        for (j in 0 until entities.length()) {
+                            val data = entities.optJSONObject(j)?.optJSONObject("data")?.optJSONObject("data") ?: continue
+                            val kind = data.optLong("kind", 0L)
+                            val ownerUid = data.optJSONObject("owner")?.optLong("uid", uid) ?: uid
+                            val title = data.optString("title", "Mix")
+                            val desc = data.optString("description", "Daily mix").take(40)
+                            val rawCover = data.optJSONObject("cover")?.optString("uri")
+                            val coverUrl = rawCover?.takeIf { it.isNotBlank() && it != "null" }?.let {
+                                "https://${it.removePrefix("https://").removePrefix("http://").replace("%%", "200x200")}"
+                            }
+                            mixes.add(DailyMix("mix_$kind", title, desc, kind, ownerUid, coverUrl))
+                        }
+                    } else if (type == "chart") {
+                        for (j in 0 until minOf(entities.length(), 15)) {
+                            val rawTrack = entities.optJSONObject(j)?.optJSONObject("data")?.optJSONObject("track") ?: continue
+                            chartTracks.add(parseTrack(rawTrack))
+                        }
+                    }
+                }
+            }
+
+            // 2. Fallback chart via rotor/chart if landing3 had no chart items
+            if (chartTracks.isEmpty()) {
+                runCatching {
+                    val json = executeJson(apiRequest("$API_BASE/chart/world").build())
+                    val list = json.getJSONObject("result").optJSONObject("chart")?.optJSONArray("tracks") ?: JSONArray()
+                    for (j in 0 until minOf(list.length(), 15)) {
+                        val rawTrack = list.optJSONObject(j)?.optJSONObject("track") ?: continue
+                        chartTracks.add(parseTrack(rawTrack))
+                    }
+                }
+            }
+
+            // 3. New releases (from rotor/station/genre:all or wave batch if needed)
+            runCatching {
+                val json = executeJson(apiRequest("$API_BASE/landing3/new-releases").build())
+                val albumIds = json.getJSONObject("result").optJSONArray("newReleases") ?: JSONArray()
+                val firstIds = buildList {
+                    for (i in 0 until minOf(albumIds.length(), 6)) {
+                        add(albumIds.optString(i))
+                    }
+                }
+                for (aid in firstIds) {
+                    if (aid.isBlank()) continue
+                    runCatching {
+                        val aJson = executeJson(apiRequest("$API_BASE/albums/$aid/with-tracks").build())
+                        val vols = aJson.getJSONObject("result").optJSONArray("volumes") ?: return@runCatching
+                        val firstVol = vols.optJSONArray(0) ?: return@runCatching
+                        val firstTrack = firstVol.optJSONObject(0) ?: return@runCatching
+                        newReleases.add(parseTrack(firstTrack))
+                    }
+                }
+            }
+
+            HomeFeed(mixes = mixes, newReleases = newReleases, chart = chartTracks)
         }
     }
 
@@ -137,12 +255,81 @@ class YandexMusicClient(private val token: String) {
                             ownerUid = owner?.optLong("uid", uid) ?: uid,
                             title = p.optString("title", "Playlist"),
                             trackCount = p.optLong("trackCount", 0L),
+                            revision = p.optInt("revision", 1),
                         ),
                     )
                 }
             }
         }
     }
+
+    suspend fun createPlaylist(title: String): Result<Playlist> = withContext(Dispatchers.IO) {
+        runCatching {
+            val form = FormBody.Builder()
+                .add("title", title.trim())
+                .add("visibility", "private")
+                .build()
+            val json = executeJson(
+                apiRequest("$API_BASE/users/$uid/playlists/create").post(form).build(),
+            )
+            val p = json.getJSONObject("result")
+            Playlist(
+                kind = p.getLong("kind"),
+                ownerUid = uid,
+                title = p.optString("title", title),
+                trackCount = 0L,
+                revision = p.optInt("revision", 1),
+            )
+        }
+    }
+
+    suspend fun renamePlaylist(kind: Long, newTitle: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val form = FormBody.Builder()
+                .add("value", newTitle.trim())
+                .build()
+            val req = apiRequest("$API_BASE/users/$uid/playlists/$kind/name").post(form).build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("Rename failed (${resp.code})")
+            }
+        }
+    }
+
+    suspend fun deletePlaylist(kind: Long): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = apiRequest("$API_BASE/users/$uid/playlists/$kind/delete")
+                .post("".toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("Delete failed (${resp.code})")
+            }
+        }
+    }
+
+    suspend fun addTrackToPlaylist(kind: Long, track: Track, revision: Int): Result<Int> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val trackObj = JSONObject().apply {
+                    put("id", track.id)
+                    if (!track.albumId.isNullOrBlank()) put("albumId", track.albumId)
+                }
+                val diff = JSONArray().put(
+                    JSONObject().apply {
+                        put("op", "insert")
+                        put("at", 0)
+                        put("tracks", JSONArray().put(trackObj))
+                    },
+                ).toString()
+                val form = FormBody.Builder()
+                    .add("diff", diff)
+                    .add("revision", revision.toString())
+                    .build()
+                val json = executeJson(
+                    apiRequest("$API_BASE/users/$uid/playlists/$kind/change-relative").post(form).build(),
+                )
+                json.optJSONObject("result")?.optInt("revision", revision + 1) ?: (revision + 1)
+            }
+        }
 
     suspend fun getPlaylistTracks(ownerUid: Long, kind: Long): Result<List<Track>> =
         withContext(Dispatchers.IO) {
@@ -160,6 +347,147 @@ class YandexMusicClient(private val token: String) {
                 }
             }
         }
+
+    suspend fun searchByCategory(query: String, category: SearchCategory): Result<List<SearchItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "$API_BASE/search".toHttpUrl().newBuilder()
+                    .addQueryParameter("text", query)
+                    .addQueryParameter("type", category.key)
+                    .addQueryParameter("page", "0")
+                    .build()
+                val result = executeJson(apiRequest(url.toString()).build()).getJSONObject("result")
+                when (category) {
+                    SearchCategory.TRACK -> {
+                        val arr = result.optJSONObject("tracks")?.optJSONArray("results") ?: JSONArray()
+                        buildList {
+                            for (i in 0 until arr.length()) {
+                                val raw = arr.optJSONObject(i) ?: continue
+                                val tr = parseTrack(raw)
+                                add(SearchItem(tr.id, tr.title, tr.artists, tr.coverUrl, category, track = tr))
+                            }
+                        }
+                    }
+                    SearchCategory.ARTIST -> {
+                        val arr = result.optJSONObject("artists")?.optJSONArray("results") ?: JSONArray()
+                        buildList {
+                            for (i in 0 until arr.length()) {
+                                val a = arr.optJSONObject(i) ?: continue
+                                val id = a.optString("id")
+                                val name = a.optString("name", "Artist")
+                                val cover = a.optJSONObject("cover")?.optString("uri")?.takeIf { it.isNotBlank() && it != "null" }?.let {
+                                    "https://${it.removePrefix("https://").removePrefix("http://").replace("%%", "200x200")}"
+                                }
+                                add(SearchItem(id, name, "Artist", cover, category))
+                            }
+                        }
+                    }
+                    SearchCategory.ALBUM -> {
+                        val arr = result.optJSONObject("albums")?.optJSONArray("results") ?: JSONArray()
+                        buildList {
+                            for (i in 0 until arr.length()) {
+                                val a = arr.optJSONObject(i) ?: continue
+                                val id = a.optString("id")
+                                val title = a.optString("title", "Album")
+                                val artist = a.optJSONArray("artists")?.optJSONObject(0)?.optString("name").orEmpty()
+                                val cover = a.optString("coverUri").takeIf { it.isNotBlank() && it != "null" }?.let {
+                                    "https://${it.removePrefix("https://").removePrefix("http://").replace("%%", "200x200")}"
+                                }
+                                add(SearchItem(id, title, artist.ifBlank { "Album" }, cover, category))
+                            }
+                        }
+                    }
+                    SearchCategory.PLAYLIST -> {
+                        val arr = result.optJSONObject("playlists")?.optJSONArray("results") ?: JSONArray()
+                        buildList {
+                            for (i in 0 until arr.length()) {
+                                val p = arr.optJSONObject(i) ?: continue
+                                val kind = p.optLong("kind", 0L)
+                                val ownerUid = p.optJSONObject("owner")?.optLong("uid", uid) ?: uid
+                                val title = p.optString("title", "Playlist")
+                                val count = p.optLong("trackCount", 0L)
+                                val pl = Playlist(kind, ownerUid, title, count)
+                                add(SearchItem("pl_$kind", title, "$count tracks", null, category, playlist = pl))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+    suspend fun getArtistInfo(artistId: String): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val json = executeJson(apiRequest("$API_BASE/artists/$artistId/brief-info").build())
+            val artist = json.getJSONObject("result").optJSONObject("artist") ?: return@runCatching null
+            val genresArr = artist.optJSONArray("genres")
+            val genres = buildList {
+                if (genresArr != null) {
+                    for (i in 0 until minOf(genresArr.length(), 3)) {
+                        val g = genresArr.optString(i)
+                        if (g.isNotBlank()) add(g)
+                    }
+                }
+            }.joinToString(", ")
+            val monthly = artist.optJSONObject("counts")?.optLong("tracks", 0L) ?: 0L
+            val likes = artist.optLong("likesCount", 0L)
+            val parts = buildList {
+                if (genres.isNotBlank()) add(genres.replaceFirstChar { it.uppercase() })
+                if (monthly > 0L) add("$monthly tracks")
+                if (likes > 0L) add("${formatCount(likes)} likes")
+            }
+            parts.joinToString(" • ").takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    private fun formatCount(n: Long): String = when {
+        n >= 1_000_000L -> String.format("%.1fM", n / 1_000_000f)
+        n >= 1_000L -> String.format("%.1fK", n / 1_000f)
+        else -> n.toString()
+    }
+
+    suspend fun getArtistTracks(artistId: String): Result<Pair<String?, List<Track>>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val json = executeJson(apiRequest("$API_BASE/artists/$artistId/tracks?page-size=40").build())
+                val tracksArr = json.getJSONObject("result").optJSONArray("tracks") ?: JSONArray()
+                val tracks = buildList {
+                    for (i in 0 until tracksArr.length()) {
+                        val raw = tracksArr.optJSONObject(i) ?: continue
+                        add(parseTrack(raw))
+                    }
+                }
+                val cover = tracks.firstOrNull()?.coverUrlLarge
+                cover to tracks
+            }
+        }
+
+    suspend fun getAlbumTracks(albumId: String): Result<Pair<String?, List<Track>>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val json = executeJson(apiRequest("$API_BASE/albums/$albumId/with-tracks").build())
+                val result = json.getJSONObject("result")
+                val rawCover = result.optString("coverUri").takeIf { it.isNotBlank() && it != "null" }?.let {
+                    "https://${it.removePrefix("https://").removePrefix("http://").replace("%%", "600x600")}"
+                }
+                val vols = result.optJSONArray("volumes") ?: JSONArray()
+                val tracks = buildList {
+                    for (v in 0 until vols.length()) {
+                        val vol = vols.optJSONArray(v) ?: continue
+                        for (i in 0 until vol.length()) {
+                            val raw = vol.optJSONObject(i) ?: continue
+                            add(parseTrack(raw))
+                        }
+                    }
+                }
+                rawCover to tracks
+            }
+        }
+
+    suspend fun findArtistIdByName(name: String): String? = withContext(Dispatchers.IO) {
+        val clean = name.substringBefore(',').trim()
+        if (clean.isBlank()) return@withContext null
+        searchByCategory(clean, SearchCategory.ARTIST).getOrNull()?.firstOrNull()?.id
+    }
 
     suspend fun search(query: String): Result<List<Track>> = withContext(Dispatchers.IO) {
         runCatching {
@@ -234,10 +562,12 @@ class YandexMusicClient(private val token: String) {
                 if (candidates.isEmpty()) throw IOException("No playable stream candidates")
 
                 val chosen = when (quality) {
-                    AudioQuality.HIGH -> candidates.last()
+                    AudioQuality.LOSSLESS -> candidates.last()
+                    AudioQuality.HIGH -> candidates.lastOrNull { it.codec == "mp3" } ?: candidates.last()
                     AudioQuality.MEDIUM -> candidates.lastOrNull { it.bitrate <= 192 }
                         ?: candidates[candidates.size / 2]
-                    AudioQuality.LOW -> candidates.first()
+                    AudioQuality.LOW -> candidates.lastOrNull { it.bitrate <= 128 } ?: candidates.first()
+                    AudioQuality.LOW_64 -> candidates.first()
                 }
 
                 val xml = http.newCall(apiRequest(chosen.downloadInfoUrl).build()).execute().use { resp ->
@@ -351,6 +681,7 @@ class YandexMusicClient(private val token: String) {
         val idVal = raw.opt("id")
         val id = idVal?.toString()?.trim('"') ?: ""
 
+        val albumId = firstAlbum?.opt("id")?.toString()?.trim('"')?.takeIf { it.isNotBlank() && it != "null" }
         return Track(
             id = id,
             title = raw.optString("title", "Unknown"),
@@ -359,6 +690,7 @@ class YandexMusicClient(private val token: String) {
             durationMs = raw.optLong("durationMs", 0L),
             liked = false,
             coverUrl = coverUrl,
+            albumId = albumId,
         )
     }
 

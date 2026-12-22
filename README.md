@@ -39,20 +39,25 @@ cp target/release/zvu ~/.local/bin/
 The Android client targets Android 16 (API 36, `minSdk 26`) and keeps memory usage low by streaming audio with a 4 MB buffer, sharing a single OkHttp pool, and caching covers as `RGB_565` with a 6 MB cap.
 
 What's in it:
-- My Wave with a smooth circular visualizer around the play button, plus Liked, Playlists, Search, and Queue.
-- Synced LRC lyrics (tap any line to jump to it).
+- My Wave with a smooth circular visualizer and mood/activity/style/language filters, plus dislike.
+- Home feed (daily mixes, new releases, chart), Liked, Playlists (create, rename, delete, add tracks), History, Search (tracks, artists, albums, playlists), and Queue (reorder/remove).
+- Clickable Artist and Album pages, including local listening time per artist and a private **zvu Rewind** summary.
+- Private local audio import (MP3/FLAC with embedded cover art) — visible only inside `zvu`, assignable to Liked or any playlist.
+- Full-screen background cava-style visualizer on Now Playing (double-tap the cover to toggle, persists across tracks).
+- 10-band EQ (`31 Hz – 16 kHz`), bass boost, stereo/virtualizer, preamp, volume normalization, crossfade (`0–12s`), playback speed (`0.5x–2x`), and sleep timer.
+- Synced LRC lyrics (tap any line to seek).
 - Save tracks directly to `Music/zvu/` via MediaStore (no storage permission needed on Android 10+).
-- Gestures: swipe left/right on the cover or mini player for next/previous, swipe down on Now Playing to collapse it.
-- Background playback with lock-screen, Bluetooth, and status bar controls.
-- Adaptive, Vantablack, and White themes, plus `320k` / `192k` / `128k` quality options.
+- Minimal Story Share Card with real album art for Telegram / Instagram Stories.
+- Monochrome home screen widget (`4×1`), background playback with lock-screen, Bluetooth, and status bar controls.
+- Adaptive, Vantablack, and White themes, plus `64k` / `128k` / `192k` / `320k` / `FLAC` quality options.
 - No analytics, no ads, `allowBackup="false"`.
 
 ### Download
 
-Grab the latest APK from [Releases](https://github.com/Nurmuhammad-Xusanov/zvu/releases/latest) (`zvu-v0.1.1.apk`, ~3.1 MB) or install it with `adb`:
+Grab the latest APK from [Releases](https://github.com/Nurmuhammad-Xusanov/zvu/releases/latest) (`zvu-v0.2.0.apk`, ~3.1 MB) or install it with `adb`:
 
 ```bash
-adb install -r zvu-v0.1.1.apk
+adb install -r zvu-v0.2.0.apk
 ```
 
 ### Build from source

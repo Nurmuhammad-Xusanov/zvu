@@ -51,6 +51,9 @@ object MediaTransportBridge {
     @Volatile
     var waveBatchId: String = ""
 
+    @Volatile
+    var onPlayPause: (() -> Unit)? = null
+
     fun clear() {
         currentTrack = null
         currentQueue = emptyList()
@@ -111,6 +114,14 @@ class MusicPlaybackService : MediaSessionService() {
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .build()
+
+        // Attach zero-RAM native Android EQ + LoudnessEnhancer to ExoPlayer's audio session
+        exoPlayer.addListener(object : Player.Listener {
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                AudioFxController.attach(audioSessionId)
+            }
+        })
+        AudioFxController.attach(exoPlayer.audioSessionId)
 
         // Wrap ExoPlayer so Next & Previous are ALWAYS enabled in Android/One UI media controls
         val sessionPlayer = object : ForwardingPlayer(exoPlayer) {
@@ -184,6 +195,7 @@ class MusicPlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         SpectrumBus.reset()
+        AudioFxController.release()
         MediaTransportBridge.clear()
         mediaSession?.run {
             player.release()

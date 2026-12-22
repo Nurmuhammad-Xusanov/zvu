@@ -2,28 +2,48 @@ package dev.zvu.music.ui
 
 import android.app.Application
 import android.content.ComponentName
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import java.io.File
+import java.io.FileOutputStream
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import dev.zvu.music.data.AppPreferences
 import dev.zvu.music.data.AudioQuality
+import dev.zvu.music.data.DailyMix
+import dev.zvu.music.data.DetailPage
 import dev.zvu.music.data.DownloadResult
+import dev.zvu.music.data.EqPreset
+import dev.zvu.music.data.HomeFeed
+import dev.zvu.music.data.LocalStore
 import dev.zvu.music.data.LyricLine
 import dev.zvu.music.data.Playlist
 import dev.zvu.music.data.RepeatMode
+import dev.zvu.music.data.RewindStats
+import dev.zvu.music.data.SearchCategory
+import dev.zvu.music.data.SearchItem
 import dev.zvu.music.data.ThemeMode
 import dev.zvu.music.data.Track
 import dev.zvu.music.data.TrackDownloader
 import dev.zvu.music.data.VisualizerMode
+import dev.zvu.music.data.WaveSettings
 import dev.zvu.music.data.YandexMusicClient
+import dev.zvu.music.player.AudioFxController
 import dev.zvu.music.player.MediaTransportBridge
 import dev.zvu.music.player.MusicPlaybackService
+import dev.zvu.music.share.ShareCardHelper
+import dev.zvu.music.widget.ZvuWidgetProvider
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,13 +51,21 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class AppTab(val label: String) {
     WAVE("Wave"),
-    LIKED("Liked"),
-    PLAYLISTS("Playlists"),
+    HOME("Home"),
+    LIBRARY("Library"),
     SEARCH("Search"),
     SETTINGS("Settings"),
+}
+
+enum class LibrarySubTab(val label: String) {
+    LIKED("Liked"),
+    PLAYLISTS("Playlists"),
+    HISTORY("History"),
+    LOCAL("Local"),
 }
 
 data class ZvuUiState(
@@ -46,15 +74,30 @@ data class ZvuUiState(
     val authError: String? = null,
     val userName: String = "",
     val activeTab: AppTab = AppTab.WAVE,
+    val librarySubTab: LibrarySubTab = LibrarySubTab.LIKED,
     val themeMode: ThemeMode = ThemeMode.ADAPTIVE,
     val audioQuality: AudioQuality = AudioQuality.HIGH,
-    val visualizerMode: VisualizerMode = VisualizerMode.BARS,
+    val playbackSpeed: Float = 1.0f,
+    val crossfadeSecs: Int = 0,
+    val normalizeAudio: Boolean = false,
+    val eqPreset: EqPreset = EqPreset.FLAT,
+    val eqBands: List<Int> = EqPreset.FLAT.bands,
+    val bassBoost: Int = 0,
+    val virtualizer: Int = 0,
+    val preampMb: Int = 0,
+    val sleepMinutesRemaining: Int = 0,
+    val slideDirection: Int = 1, // +1 next (slide left), -1 prev (slide right)
     val shuffle: Boolean = false,
     val repeatMode: RepeatMode = RepeatMode.OFF,
-    // Lists
+    // Wave
+    val waveSettings: WaveSettings = WaveSettings(),
     val waveTracks: List<Track> = emptyList(),
     val waveBatchId: String = "",
     val waveLoading: Boolean = false,
+    // Home
+    val homeFeed: HomeFeed = HomeFeed(),
+    val homeLoading: Boolean = false,
+    // Library
     val likedTracks: List<Track> = emptyList(),
     val likedIds: Set<String> = emptySet(),
     val likedLoading: Boolean = false,
@@ -63,8 +106,13 @@ data class ZvuUiState(
     val openPlaylist: Playlist? = null,
     val playlistTracks: List<Track> = emptyList(),
     val playlistTracksLoading: Boolean = false,
+    val historyTracks: List<Track> = emptyList(),
+    val localTracks: List<Track> = emptyList(),
+    val rewindStats: RewindStats = RewindStats(),
+    // Search
     val searchQuery: String = "",
-    val searchResults: List<Track> = emptyList(),
+    val searchCategory: SearchCategory = SearchCategory.TRACK,
+    val searchItems: List<SearchItem> = emptyList(),
     val searchLoading: Boolean = false,
     // Queue & playback
     val queue: List<Track> = emptyList(),
@@ -81,20 +129,28 @@ data class ZvuUiState(
     // Downloads
     val downloadingIds: Set<String> = emptySet(),
     val downloadedIds: Set<String> = emptySet(),
-    // Overlays / status
+    // Overlays
     val statusMessage: String? = null,
     val showNowPlaying: Boolean = false,
     val showLyricsInPlayer: Boolean = false,
+    val showCavaInPlayer: Boolean = false,
+    val cavaMode: VisualizerMode = VisualizerMode.BARS,
     val showQueueSheet: Boolean = false,
+    val showAudioSheet: Boolean = false,
+    val showRewindSheet: Boolean = false,
+    val addToPlaylistTrack: Track? = null,
+    val detailPage: DetailPage? = null,
 )
 
 class ZvuViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = AppPreferences(app)
+    private val localStore = LocalStore(app)
     private var api: YandexMusicClient? = null
     private var mediaController: MediaController? = null
     private var positionJob: Job? = null
     private var playTrackJob: Job? = null
     private var lyricsJob: Job? = null
+    private var sleepJob: Job? = null
     private var waveFetchInFlight = false
     private var currentTrackStartedFromWave = false
     private var pendingSeekTargetMs: Long? = null
@@ -102,16 +158,35 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _state = MutableStateFlow(
         ZvuUiState(
+            // Start straight inside the app when a saved token exists (prevents 0.5s login flash!)
+            isAuthenticated = prefs.token.isNotBlank(),
             themeMode = prefs.themeMode,
             audioQuality = prefs.audioQuality,
-            visualizerMode = prefs.visualizerMode,
+            playbackSpeed = prefs.playbackSpeed,
+            crossfadeSecs = prefs.crossfadeSecs,
+            normalizeAudio = prefs.normalizeAudio,
+            eqPreset = prefs.eqPreset,
+            eqBands = prefs.eqBands,
+            bassBoost = prefs.bassBoost,
+            virtualizer = prefs.virtualizer,
+            preampMb = prefs.preampMb,
+            waveSettings = prefs.waveSettings,
+            historyTracks = localStore.loadHistory(),
+            localTracks = localStore.loadLocalTracks(),
+            rewindStats = localStore.loadRewindStats(),
         ),
     )
     val state: StateFlow<ZvuUiState> = _state.asStateFlow()
 
     init {
+        AudioFxController.applyBands(prefs.eqBands)
+        AudioFxController.applyBassBoost(prefs.bassBoost)
+        AudioFxController.applyVirtualizer(prefs.virtualizer)
+        AudioFxController.applyPreampMb(prefs.preampMb)
+        AudioFxController.applyNormalize(prefs.normalizeAudio)
         MediaTransportBridge.onNext = { playNext() }
         MediaTransportBridge.onPrevious = { playPrevious() }
+        MediaTransportBridge.onPlayPause = { togglePlayPause() }
         initMediaController()
         val savedToken = prefs.token
         if (savedToken.isNotBlank()) {
@@ -128,16 +203,13 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
                 val controller = future.get()
                 mediaController = controller
                 controller.addListener(playerListener)
+                controller.playbackParameters = PlaybackParameters(_state.value.playbackSpeed)
                 restoreRunningPlayback(controller)
                 startPositionLoop()
             }
         }, ContextCompat.getMainExecutor(context))
     }
 
-    /**
-     * When the user swipes the app away from Recents while music keeps playing in
-     * [MusicPlaybackService] and later reopens the app, seamlessly restore the UI state.
-     */
     private fun restoreRunningPlayback(controller: MediaController) {
         val item = controller.currentMediaItem ?: return
         val restoredTrack = MediaTransportBridge.currentTrack ?: run {
@@ -167,27 +239,17 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
                 durationMs = dur,
             )
         }
-        // Re-fetch lyrics when API is ready if user opens Now Playing
-        val client = api
-        if (client != null) {
-            lyricsJob?.cancel()
-            lyricsJob = viewModelScope.launch {
-                val lines = client.getLyrics(restoredTrack.id, restoredTrack.artists, restoredTrack.title)
-                if (_state.value.currentTrack?.id == restoredTrack.id) {
-                    _state.update { it.copy(lyrics = lines, lyricsLoading = false) }
-                }
-            }
-        }
+        ZvuWidgetProvider.updateAll(getApplication(), controller.isPlaying)
     }
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _state.update { it.copy(isPlaying = isPlaying) }
+            ZvuWidgetProvider.updateAll(getApplication(), isPlaying)
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            val buffering = playbackState == Player.STATE_BUFFERING
-            _state.update { it.copy(isBuffering = buffering) }
+            _state.update { it.copy(isBuffering = playbackState == Player.STATE_BUFFERING) }
             if (playbackState == Player.STATE_ENDED) {
                 onTrackEnded()
             }
@@ -211,12 +273,24 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
                             pendingSeekTargetMs = null
                             rawPos
                         } else {
-                            // Hold displayed position while streamed MP3 buffers to new offset
                             pending
                         }
                     } else {
                         pendingSeekTargetMs = null
                         rawPos
+                    }
+                    // Lightweight single-player crossfade volume ramp
+                    val fadeMs = _state.value.crossfadeSecs * 1000L
+                    if (fadeMs > 0L && dur > fadeMs * 2 && controller.isPlaying) {
+                        val remaining = dur - pos
+                        val targetVol = when {
+                            pos < fadeMs -> (pos.toFloat() / fadeMs).coerceIn(0.05f, 1f)
+                            remaining < fadeMs -> (remaining.toFloat() / fadeMs).coerceIn(0.05f, 1f)
+                            else -> 1f
+                        }
+                        controller.volume = targetVol
+                    } else if (controller.volume < 0.99f) {
+                        controller.volume = 1f
                     }
                     _state.update {
                         if (it.positionMs != pos || it.durationMs != dur) {
@@ -255,11 +329,21 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
                     loadMyWave(reset = true)
                     loadLikedTracks()
                     loadPlaylists()
+                    loadHomeFeed()
                 }
                 .onFailure { err ->
-                    if (isAutoLogin) {
-                        prefs.clearToken()
+                    val rejected = err.message?.contains("401") == true || err.message?.contains("403") == true
+                    if (isAutoLogin && !rejected) {
+                        // Transient network issue — keep user inside app (offline local tracks still work!)
+                        _state.update {
+                            it.copy(
+                                isConnecting = false,
+                                statusMessage = "Offline mode: ${err.message}",
+                            )
+                        }
+                        return@onFailure
                     }
+                    if (isAutoLogin) prefs.clearToken()
                     _state.update {
                         it.copy(
                             isConnecting = false,
@@ -281,19 +365,163 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
             ZvuUiState(
                 themeMode = it.themeMode,
                 audioQuality = it.audioQuality,
-                visualizerMode = it.visualizerMode,
+                playbackSpeed = it.playbackSpeed,
+                crossfadeSecs = it.crossfadeSecs,
+                normalizeAudio = it.normalizeAudio,
+                eqPreset = it.eqPreset,
+                eqBands = it.eqBands,
+                localTracks = it.localTracks,
+                historyTracks = it.historyTracks,
+                rewindStats = it.rewindStats,
             )
         }
     }
 
     fun setTab(tab: AppTab) {
-        _state.update { it.copy(activeTab = tab) }
-        if (tab == AppTab.WAVE && _state.value.waveTracks.isEmpty()) {
+        val sameTab = _state.value.activeTab == tab
+        if (sameTab) {
+            // Re-tapping active tab resets straight back to its initial section!
+            _state.update { s ->
+                s.copy(
+                    detailPage = null,
+                    openPlaylist = if (tab == AppTab.LIBRARY) null else s.openPlaylist,
+                    librarySubTab = if (tab == AppTab.LIBRARY) LibrarySubTab.LIKED else s.librarySubTab,
+                    searchCategory = if (tab == AppTab.SEARCH) SearchCategory.TRACK else s.searchCategory,
+                )
+            }
+            return
+        }
+        _state.update { it.copy(activeTab = tab, detailPage = null) }
+        when (tab) {
+            AppTab.WAVE -> if (_state.value.waveTracks.isEmpty()) loadMyWave(reset = true)
+            AppTab.HOME -> if (_state.value.homeFeed.chart.isEmpty() && _state.value.homeFeed.mixes.isEmpty()) loadHomeFeed()
+            AppTab.LIBRARY -> {
+                if (_state.value.likedTracks.isEmpty()) loadLikedTracks()
+                if (_state.value.playlists.isEmpty()) loadPlaylists()
+            }
+            else -> {}
+        }
+    }
+
+    fun openArtist(artistId: String, name: String, coverUrl: String? = null) {
+        val client = api ?: return
+        val listenedMins = localStore.getArtistMinutes(name)
+        _state.update {
+            it.copy(
+                showNowPlaying = false,
+                detailPage = DetailPage(
+                    title = name,
+                    subtitle = "Artist",
+                    coverUrl = coverUrl,
+                    loading = true,
+                    listenedMinutes = listenedMins,
+                    isArtist = true,
+                ),
+            )
+        }
+        viewModelScope.launch {
+            val infoLine = client.getArtistInfo(artistId)
+            client.getArtistTracks(artistId)
+                .onSuccess { (cover, tracks) ->
+                    val likedIds = _state.value.likedIds
+                    _state.update {
+                        it.copy(
+                            detailPage = DetailPage(
+                                title = name,
+                                subtitle = "${tracks.size} tracks",
+                                coverUrl = coverUrl ?: cover,
+                                tracks = tracks.map { t -> t.copy(liked = t.id in likedIds) },
+                                loading = false,
+                                infoLine = infoLine,
+                                listenedMinutes = listenedMins,
+                                isArtist = true,
+                            ),
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _state.update {
+                        it.copy(
+                            detailPage = it.detailPage?.copy(loading = false, infoLine = infoLine),
+                            statusMessage = "Artist: ${err.message}",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun openArtistByName(name: String) {
+        val client = api ?: return
+        val cleanName = name.substringBefore(',').trim()
+        if (cleanName.isBlank()) return
+        _state.update {
+            it.copy(
+                showNowPlaying = false,
+                detailPage = DetailPage(title = cleanName, subtitle = "Artist", loading = true),
+            )
+        }
+        viewModelScope.launch {
+            val id = client.findArtistIdByName(cleanName)
+            if (id != null) {
+                openArtist(id, cleanName)
+            } else {
+                _state.update {
+                    it.copy(detailPage = null, statusMessage = "Artist not found")
+                }
+            }
+        }
+    }
+
+    fun openAlbum(albumId: String, title: String, subtitle: String, coverUrl: String? = null) {
+        val client = api ?: return
+        _state.update {
+            it.copy(
+                showNowPlaying = false,
+                detailPage = DetailPage(title = title, subtitle = subtitle, coverUrl = coverUrl, loading = true),
+            )
+        }
+        viewModelScope.launch {
+            client.getAlbumTracks(albumId)
+                .onSuccess { (cover, tracks) ->
+                    val likedIds = _state.value.likedIds
+                    _state.update {
+                        it.copy(
+                            detailPage = DetailPage(
+                                title = title,
+                                subtitle = "$subtitle • ${tracks.size} tracks",
+                                coverUrl = coverUrl ?: cover,
+                                tracks = tracks.map { t -> t.copy(liked = t.id in likedIds) },
+                                loading = false,
+                            ),
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _state.update {
+                        it.copy(
+                            detailPage = it.detailPage?.copy(loading = false),
+                            statusMessage = "Album: ${err.message}",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun closeDetailPage() {
+        _state.update { it.copy(detailPage = null) }
+    }
+
+    fun setLibrarySubTab(sub: LibrarySubTab) {
+        _state.update { it.copy(librarySubTab = sub) }
+    }
+
+    // --- Wave ---
+    fun updateWaveSettings(newSettings: WaveSettings) {
+        prefs.waveSettings = newSettings
+        _state.update { it.copy(waveSettings = newSettings) }
+        viewModelScope.launch {
+            api?.applyWaveSettings(newSettings)
             loadMyWave(reset = true)
-        } else if (tab == AppTab.LIKED && _state.value.likedTracks.isEmpty()) {
-            loadLikedTracks()
-        } else if (tab == AppTab.PLAYLISTS && _state.value.playlists.isEmpty()) {
-            loadPlaylists()
         }
     }
 
@@ -304,15 +532,12 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             _state.update { it.copy(waveLoading = true) }
             val lastTrackId = if (reset) null else _state.value.waveTracks.lastOrNull()?.id
-            client.getMyWave(lastTrackId)
+            client.getMyWave(lastTrackId, _state.value.waveSettings)
                 .onSuccess { batch ->
                     val likedIds = _state.value.likedIds
-                    val tagged = batch.tracks.map { t ->
-                        t.copy(liked = t.liked || t.id in likedIds)
-                    }
+                    val tagged = batch.tracks.map { it.copy(liked = it.liked || it.id in likedIds) }
                     _state.update { s ->
                         val updatedWave = if (reset) tagged else (s.waveTracks + tagged).distinctBy { it.id }
-                        // Also extend active queue if user is listening to My Wave
                         val updatedQueue = if (!reset && currentTrackStartedFromWave) {
                             (s.queue + tagged).distinctBy { it.id }
                         } else {
@@ -327,17 +552,46 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 .onFailure { err ->
-                    _state.update {
-                        it.copy(
-                            waveLoading = false,
-                            statusMessage = "My Wave: ${err.message}",
-                        )
-                    }
+                    _state.update { it.copy(waveLoading = false, statusMessage = "My Wave: ${err.message}") }
                 }
             waveFetchInFlight = false
         }
     }
 
+    fun dislikeTrack(track: Track) {
+        if (track.isLocal) return
+        viewModelScope.launch {
+            api?.dislikeTrack(track.id)
+            val wasPlaying = _state.value.currentTrack?.id == track.id
+            _state.update { s ->
+                s.copy(
+                    waveTracks = s.waveTracks.filterNot { it.id == track.id },
+                    queue = s.queue.filterNot { it.id == track.id },
+                    statusMessage = "Disliked",
+                )
+            }
+            if (wasPlaying) playNext()
+        }
+    }
+
+    // --- Home ---
+    fun loadHomeFeed() {
+        val client = api ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(homeLoading = true) }
+            client.getHomeFeed()
+                .onSuccess { feed -> _state.update { it.copy(homeFeed = feed, homeLoading = false) } }
+                .onFailure { _state.update { it.copy(homeLoading = false) } }
+        }
+    }
+
+    fun openDailyMix(mix: DailyMix) {
+        val pl = Playlist(mix.kind, mix.ownerUid, mix.title, 0L, 1, mix.coverUrl)
+        _state.update { it.copy(activeTab = AppTab.LIBRARY, librarySubTab = LibrarySubTab.PLAYLISTS) }
+        openPlaylist(pl)
+    }
+
+    // --- Library ---
     fun loadLikedTracks() {
         val client = api ?: return
         viewModelScope.launch {
@@ -351,17 +605,12 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
                             likedIds = ids,
                             likedLoading = false,
                             waveTracks = s.waveTracks.map { it.copy(liked = it.id in ids) },
-                            currentTrack = s.currentTrack?.copy(liked = s.currentTrack.id in ids),
+                            currentTrack = s.currentTrack?.let { c -> if (c.isLocal) c else c.copy(liked = c.id in ids) },
                         )
                     }
                 }
                 .onFailure { err ->
-                    _state.update {
-                        it.copy(
-                            likedLoading = false,
-                            statusMessage = "Liked: ${err.message}",
-                        )
-                    }
+                    _state.update { it.copy(likedLoading = false, statusMessage = "Liked: ${err.message}") }
                 }
         }
     }
@@ -371,43 +620,109 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             _state.update { it.copy(playlistsLoading = true) }
             client.getPlaylists()
-                .onSuccess { list ->
-                    _state.update { it.copy(playlists = list, playlistsLoading = false) }
+                .onSuccess { list -> _state.update { it.copy(playlists = list, playlistsLoading = false) } }
+                .onFailure { err -> _state.update { it.copy(playlistsLoading = false, statusMessage = "Playlists: ${err.message}") } }
+        }
+    }
+
+    fun createPlaylist(title: String) {
+        val clean = title.trim()
+        if (clean.isBlank()) return
+        val client = api ?: return
+        viewModelScope.launch {
+            client.createPlaylist(clean)
+                .onSuccess { pl ->
+                    _state.update { it.copy(playlists = listOf(pl) + it.playlists, statusMessage = "Created \"$clean\"") }
                 }
-                .onFailure { err ->
-                    _state.update {
-                        it.copy(
-                            playlistsLoading = false,
-                            statusMessage = "Playlists: ${err.message}",
+                .onFailure { err -> _state.update { it.copy(statusMessage = "Create failed: ${err.message}") } }
+        }
+    }
+
+    fun renamePlaylist(playlist: Playlist, newTitle: String) {
+        val clean = newTitle.trim()
+        if (clean.isBlank()) return
+        val client = api ?: return
+        viewModelScope.launch {
+            client.renamePlaylist(playlist.kind, clean)
+                .onSuccess {
+                    _state.update { s ->
+                        s.copy(
+                            playlists = s.playlists.map { if (it.kind == playlist.kind) it.copy(title = clean) else it },
+                            openPlaylist = if (s.openPlaylist?.kind == playlist.kind) s.openPlaylist.copy(title = clean) else s.openPlaylist,
+                            statusMessage = "Renamed",
                         )
                     }
                 }
+                .onFailure { err -> _state.update { it.copy(statusMessage = "Rename failed: ${err.message}") } }
+        }
+    }
+
+    fun deletePlaylist(playlist: Playlist) {
+        val client = api ?: return
+        viewModelScope.launch {
+            client.deletePlaylist(playlist.kind)
+                .onSuccess {
+                    _state.update { s ->
+                        s.copy(
+                            playlists = s.playlists.filterNot { it.kind == playlist.kind },
+                            openPlaylist = if (s.openPlaylist?.kind == playlist.kind) null else s.openPlaylist,
+                            statusMessage = "Deleted \"${playlist.title}\"",
+                        )
+                    }
+                }
+                .onFailure { err -> _state.update { it.copy(statusMessage = "Delete failed: ${err.message}") } }
+        }
+    }
+
+    fun openAddToPlaylist(track: Track) {
+        _state.update { it.copy(addToPlaylistTrack = track) }
+    }
+
+    fun closeAddToPlaylist() {
+        _state.update { it.copy(addToPlaylistTrack = null) }
+    }
+
+    fun addTrackToPlaylist(playlist: Playlist, track: Track) {
+        closeAddToPlaylist()
+        if (track.isLocal) {
+            localStore.addLocalTrackToPlaylist(playlist.kind, track.id)
+            _state.update { it.copy(statusMessage = "Added local track to ${playlist.title}") }
+            if (_state.value.openPlaylist?.kind == playlist.kind) openPlaylist(playlist)
+            return
+        }
+        val client = api ?: return
+        viewModelScope.launch {
+            client.addTrackToPlaylist(playlist.kind, track, playlist.revision)
+                .onSuccess { newRev ->
+                    _state.update { s ->
+                        s.copy(
+                            playlists = s.playlists.map {
+                                if (it.kind == playlist.kind) it.copy(revision = newRev, trackCount = it.trackCount + 1) else it
+                            },
+                            statusMessage = "Added to ${playlist.title}",
+                        )
+                    }
+                }
+                .onFailure { err -> _state.update { it.copy(statusMessage = "Add failed: ${err.message}") } }
         }
     }
 
     fun openPlaylist(playlist: Playlist) {
         val client = api ?: return
-        _state.update {
-            it.copy(
-                openPlaylist = playlist,
-                playlistTracks = emptyList(),
-                playlistTracksLoading = true,
-            )
-        }
+        _state.update { it.copy(openPlaylist = playlist, playlistTracks = emptyList(), playlistTracksLoading = true) }
         viewModelScope.launch {
+            val localIds = localStore.getLocalPlaylistTrackIds(playlist.kind)
+            val localForPl = _state.value.localTracks.filter { it.id in localIds }
             client.getPlaylistTracks(playlist.ownerUid, playlist.kind)
                 .onSuccess { tracks ->
                     val likedIds = _state.value.likedIds
-                    _state.update {
-                        it.copy(
-                            playlistTracks = tracks.map { t -> t.copy(liked = t.id in likedIds) },
-                            playlistTracksLoading = false,
-                        )
-                    }
+                    val remote = tracks.map { it.copy(liked = it.id in likedIds) }
+                    _state.update { it.copy(playlistTracks = localForPl + remote, playlistTracksLoading = false) }
                 }
                 .onFailure { err ->
                     _state.update {
                         it.copy(
+                            playlistTracks = localForPl,
                             playlistTracksLoading = false,
                             statusMessage = "Playlist: ${err.message}",
                         )
@@ -420,46 +735,118 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(openPlaylist = null, playlistTracks = emptyList()) }
     }
 
+    // --- Private Local Audio Import ---
+    fun importLocalAudio(uri: Uri) {
+        val context = getApplication<Application>()
+        viewModelScope.launch {
+            val track = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+                val retriever = MediaMetadataRetriever()
+                val hash = uri.toString().hashCode()
+                var title = uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: "Local track"
+                var artist = "Local file"
+                var album = ""
+                var durationMs = 0L
+                var coverUrl: String? = null
+                runCatching {
+                    retriever.setDataSource(context, uri)
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }?.let { title = it }
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }?.let { artist = it }
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)?.let { album = it }
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.let { durationMs = it }
+                    // Extract embedded cover art and store as a compact JPEG in app-private filesDir
+                    val artBytes = retriever.embeddedPicture
+                    if (artBytes != null && artBytes.isNotEmpty()) {
+                        val bmp = BitmapFactory.decodeByteArray(artBytes, 0, artBytes.size)
+                        if (bmp != null) {
+                            val dir = File(context.filesDir, "local_covers").apply { mkdirs() }
+                            val file = File(dir, "$hash.jpg")
+                            val maxDim = 600
+                            val scaled = if (bmp.width > maxDim || bmp.height > maxDim) {
+                                val ratio = minOf(maxDim.toFloat() / bmp.width, maxDim.toFloat() / bmp.height)
+                                Bitmap.createScaledBitmap(bmp, (bmp.width * ratio).toInt().coerceAtLeast(1), (bmp.height * ratio).toInt().coerceAtLeast(1), true)
+                            } else bmp
+                            FileOutputStream(file).use { out ->
+                                scaled.compress(Bitmap.CompressFormat.JPEG, 86, out)
+                            }
+                            if (scaled !== bmp) bmp.recycle()
+                            scaled.recycle()
+                            coverUrl = Uri.fromFile(file).toString()
+                        }
+                    }
+                }
+                runCatching { retriever.release() }
+                Track(
+                    id = "local_$hash",
+                    title = title,
+                    artists = artist,
+                    album = album,
+                    durationMs = durationMs,
+                    liked = false,
+                    coverUrl = coverUrl,
+                    localUri = uri.toString(),
+                )
+            }
+            localStore.addLocalTrack(track)
+            _state.update {
+                it.copy(
+                    localTracks = localStore.loadLocalTracks(),
+                    statusMessage = "Imported: ${track.title}",
+                )
+            }
+        }
+    }
+
+    fun removeLocalTrack(track: Track) {
+        localStore.removeLocalTrack(track.id)
+        _state.update { it.copy(localTracks = localStore.loadLocalTracks(), statusMessage = "Removed local track") }
+    }
+
+    fun clearHistory() {
+        localStore.clearHistory()
+        _state.update { it.copy(historyTracks = emptyList(), statusMessage = "History cleared") }
+    }
+
+    // --- Search ---
     fun updateSearchQuery(query: String) {
         _state.update { it.copy(searchQuery = query) }
+    }
+
+    fun setSearchCategory(cat: SearchCategory) {
+        _state.update { it.copy(searchCategory = cat) }
+        if (_state.value.searchQuery.isNotBlank()) submitSearch()
     }
 
     fun submitSearch() {
         val client = api ?: return
         val q = _state.value.searchQuery.trim()
         if (q.isBlank()) return
+        val cat = _state.value.searchCategory
         viewModelScope.launch {
             _state.update { it.copy(searchLoading = true) }
-            client.search(q)
-                .onSuccess { tracks ->
+            client.searchByCategory(q, cat)
+                .onSuccess { items ->
                     val likedIds = _state.value.likedIds
-                    _state.update {
-                        it.copy(
-                            searchResults = tracks.map { t -> t.copy(liked = t.id in likedIds) },
-                            searchLoading = false,
-                        )
+                    val tagged = items.map { item ->
+                        item.copy(track = item.track?.copy(liked = item.track.id in likedIds))
                     }
+                    _state.update { it.copy(searchItems = tagged, searchLoading = false) }
                 }
                 .onFailure { err ->
-                    _state.update {
-                        it.copy(
-                            searchLoading = false,
-                            statusMessage = "Search: ${err.message}",
-                        )
-                    }
+                    _state.update { it.copy(searchLoading = false, statusMessage = "Search: ${err.message}") }
                 }
         }
     }
 
+    // --- Playback & Queue ---
     fun playFromList(tracks: List<Track>, index: Int, fromWave: Boolean = false) {
         if (tracks.isEmpty() || index !in tracks.indices) return
         currentTrackStartedFromWave = fromWave
-        _state.update {
-            it.copy(
-                queue = tracks,
-                queueIndex = index,
-            )
-        }
+        _state.update { it.copy(queue = tracks, queueIndex = index) }
         playTrackInternal(tracks[index])
     }
 
@@ -467,40 +854,66 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
         if (tracks.isEmpty()) return
         val shuffled = tracks.shuffled()
         currentTrackStartedFromWave = fromWave
-        _state.update {
-            it.copy(
-                queue = shuffled,
-                queueIndex = 0,
-                shuffle = true,
-            )
-        }
+        _state.update { it.copy(queue = shuffled, queueIndex = 0, shuffle = true) }
         playTrackInternal(shuffled.first())
     }
 
     fun addToQueue(track: Track) {
         _state.update { s ->
             val updated = s.queue + track
-            s.copy(
-                queue = updated,
-                statusMessage = "Added to queue: ${track.title}",
-            )
+            MediaTransportBridge.currentQueue = updated
+            s.copy(queue = updated, statusMessage = "Added to queue: ${track.title}")
+        }
+    }
+
+    fun moveQueueItem(index: Int, delta: Int) {
+        _state.update { s ->
+            val target = index + delta
+            if (index !in s.queue.indices || target !in s.queue.indices) return@update s
+            val mutable = s.queue.toMutableList()
+            val item = mutable.removeAt(index)
+            mutable.add(target, item)
+            val newIdx = when (s.queueIndex) {
+                index -> target
+                target -> index
+                else -> s.queueIndex
+            }
+            MediaTransportBridge.currentQueue = mutable
+            MediaTransportBridge.currentQueueIndex = newIdx
+            s.copy(queue = mutable, queueIndex = newIdx)
+        }
+    }
+
+    fun removeQueueItem(index: Int) {
+        _state.update { s ->
+            if (index !in s.queue.indices || s.queue.size <= 1) return@update s
+            val mutable = s.queue.toMutableList()
+            mutable.removeAt(index)
+            val newIdx = when {
+                index < s.queueIndex -> s.queueIndex - 1
+                s.queueIndex >= mutable.size -> mutable.lastIndex
+                else -> s.queueIndex
+            }
+            MediaTransportBridge.currentQueue = mutable
+            MediaTransportBridge.currentQueueIndex = newIdx
+            s.copy(queue = mutable, queueIndex = newIdx)
         }
     }
 
     private fun playTrackInternal(track: Track) {
-        val client = api ?: return
         playTrackJob?.cancel()
         lyricsJob?.cancel()
 
         val prev = _state.value.currentTrack
         val prevPlayedSecs = _state.value.positionMs / 1000.0
         val waveBatch = _state.value.waveBatchId
-        if (prev != null && currentTrackStartedFromWave && waveBatch.isNotBlank()) {
+        if (prev != null && !prev.isLocal && currentTrackStartedFromWave && waveBatch.isNotBlank()) {
             viewModelScope.launch {
-                client.sendRotorFeedback(waveBatch, "skip", prev.id, prevPlayedSecs)
+                api?.sendRotorFeedback(waveBatch, "skip", prev.id, prevPlayedSecs)
             }
         }
 
+        localStore.recordPlay(track)
         _state.update {
             it.copy(
                 currentTrack = track,
@@ -508,17 +921,42 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
                 durationMs = track.durationMs,
                 isBuffering = true,
                 lyrics = emptyList(),
-                lyricsLoading = true,
+                lyricsLoading = !track.isLocal,
+                historyTracks = localStore.loadHistory(),
+                rewindStats = localStore.loadRewindStats(),
             )
         }
-        // Keep service bridge in sync so reopening after swipe-from-Recents restores everything
         MediaTransportBridge.currentTrack = track
         MediaTransportBridge.currentQueue = _state.value.queue
         MediaTransportBridge.currentQueueIndex = _state.value.queueIndex
         MediaTransportBridge.startedFromWave = currentTrackStartedFromWave
         MediaTransportBridge.waveBatchId = waveBatch
+        ZvuWidgetProvider.updateAll(getApplication(), true)
 
-        // Fetch lyrics in parallel
+        // Private local audio file — play directly from content:// URI!
+        if (track.isLocal) {
+            val controller = mediaController ?: return
+            val label = "LOCAL"
+            MediaTransportBridge.currentQualityLabel = label
+            _state.update { it.copy(currentQualityLabel = label) }
+            val md = MediaMetadata.Builder()
+                .setTitle(track.title)
+                .setArtist(track.artists)
+                .setAlbumTitle(track.album)
+                .build()
+            val item = MediaItem.Builder()
+                .setMediaId(track.id)
+                .setUri(Uri.parse(track.localUri))
+                .setMediaMetadata(md)
+                .build()
+            controller.setMediaItem(item)
+            controller.playbackParameters = PlaybackParameters(_state.value.playbackSpeed)
+            controller.prepare()
+            controller.play()
+            return
+        }
+
+        val client = api ?: return
         lyricsJob = viewModelScope.launch {
             val lines = client.getLyrics(track.id, track.artists, track.title)
             if (_state.value.currentTrack?.id == track.id) {
@@ -526,60 +964,46 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        // Resolve stream URL and start ExoPlayer streaming
         playTrackJob = viewModelScope.launch {
-            val quality = _state.value.audioQuality
-            client.getStreamUrl(track.id, quality)
+            client.getStreamUrl(track.id, _state.value.audioQuality)
                 .onSuccess { (url, label) ->
                     if (_state.value.currentTrack?.id != track.id) return@onSuccess
                     MediaTransportBridge.currentQualityLabel = label
                     _state.update { it.copy(currentQualityLabel = label) }
                     val controller = mediaController ?: return@onSuccess
-                    val metadata = MediaMetadata.Builder()
+                    val md = MediaMetadata.Builder()
                         .setTitle(track.title)
                         .setArtist(track.artists)
                         .setAlbumTitle(track.album)
-                        .apply {
-                            track.coverUrlLarge?.let { setArtworkUri(Uri.parse(it)) }
-                        }
+                        .apply { track.coverUrlLarge?.let { setArtworkUri(Uri.parse(it)) } }
                         .build()
                     val item = MediaItem.Builder()
                         .setMediaId(track.id)
                         .setUri(url)
-                        .setMediaMetadata(metadata)
+                        .setMediaMetadata(md)
                         .build()
                     controller.setMediaItem(item)
+                    controller.playbackParameters = PlaybackParameters(_state.value.playbackSpeed)
                     controller.prepare()
                     controller.play()
 
                     if (currentTrackStartedFromWave && waveBatch.isNotBlank()) {
                         client.sendRotorFeedback(waveBatch, "trackStarted", track.id, 0.0)
                     }
-
-                    // Prefetch next My Wave batch when nearing the end
                     val s = _state.value
                     if (currentTrackStartedFromWave && s.queue.size - s.queueIndex <= 3) {
                         loadMyWave(reset = false)
                     }
                 }
                 .onFailure { err ->
-                    _state.update {
-                        it.copy(
-                            isBuffering = false,
-                            statusMessage = "Playback error: ${err.message}",
-                        )
-                    }
+                    _state.update { it.copy(isBuffering = false, statusMessage = "Playback error: ${err.message}") }
                 }
         }
     }
 
     fun togglePlayPause() {
         val controller = mediaController ?: return
-        if (controller.isPlaying) {
-            controller.pause()
-        } else {
-            controller.play()
-        }
+        if (controller.isPlaying) controller.pause() else controller.play()
     }
 
     fun seekTo(ms: Long) {
@@ -595,8 +1019,7 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
         val s = _state.value
         if (s.queue.isEmpty()) return
         val nextIdx = if (s.shuffle && s.queue.size > 1) {
-            val candidates = s.queue.indices.filter { it != s.queueIndex }
-            candidates.random()
+            s.queue.indices.filter { it != s.queueIndex }.random()
         } else {
             val candidate = s.queueIndex + 1
             when {
@@ -605,32 +1028,27 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
                 else -> return
             }
         }
-        _state.update { it.copy(queueIndex = nextIdx) }
+        _state.update { it.copy(queueIndex = nextIdx, slideDirection = 1) }
         playTrackInternal(s.queue[nextIdx])
     }
 
     fun playPrevious() {
         val s = _state.value
-        if (s.positionMs > 4000L) {
-            seekTo(0L)
-            return
-        }
-        if (s.queue.isEmpty() || s.queueIndex <= 0) {
+        if (s.positionMs > 4000L || s.queue.isEmpty() || s.queueIndex <= 0) {
             seekTo(0L)
             return
         }
         val prevIdx = s.queueIndex - 1
-        _state.update { it.copy(queueIndex = prevIdx) }
+        _state.update { it.copy(queueIndex = prevIdx, slideDirection = -1) }
         playTrackInternal(s.queue[prevIdx])
     }
 
     private fun onTrackEnded() {
         val s = _state.value
         val finished = s.currentTrack
-        if (finished != null && currentTrackStartedFromWave && s.waveBatchId.isNotBlank()) {
-            val played = s.durationMs / 1000.0
+        if (finished != null && !finished.isLocal && currentTrackStartedFromWave && s.waveBatchId.isNotBlank()) {
             viewModelScope.launch {
-                api?.sendRotorFeedback(s.waveBatchId, "trackFinished", finished.id, played)
+                api?.sendRotorFeedback(s.waveBatchId, "trackFinished", finished.id, s.durationMs / 1000.0)
             }
         }
         if (s.repeatMode == RepeatMode.ONE && finished != null) {
@@ -642,8 +1060,19 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun toggleLike(track: Track) {
-        val client = api ?: return
         val newLiked = !track.liked
+        if (track.isLocal) {
+            localStore.setLocalTrackLiked(track.id, newLiked)
+            _state.update { s ->
+                s.copy(
+                    localTracks = localStore.loadLocalTracks(),
+                    currentTrack = if (s.currentTrack?.id == track.id) s.currentTrack.copy(liked = newLiked) else s.currentTrack,
+                    statusMessage = if (newLiked) "Liked" else "Removed from Liked",
+                )
+            }
+            return
+        }
+        val client = api ?: return
         viewModelScope.launch {
             client.likeTrack(track.id, newLiked)
                 .onSuccess {
@@ -659,67 +1088,135 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
                             likedTracks = updatedLiked,
                             waveTracks = s.waveTracks.map { if (it.id == track.id) it.copy(liked = newLiked) else it },
                             playlistTracks = s.playlistTracks.map { if (it.id == track.id) it.copy(liked = newLiked) else it },
-                            searchResults = s.searchResults.map { if (it.id == track.id) it.copy(liked = newLiked) else it },
                             queue = s.queue.map { if (it.id == track.id) it.copy(liked = newLiked) else it },
                             currentTrack = if (s.currentTrack?.id == track.id) s.currentTrack.copy(liked = newLiked) else s.currentTrack,
                             statusMessage = if (newLiked) "Liked" else "Removed from Liked",
                         )
                     }
                 }
-                .onFailure { err ->
-                    _state.update { it.copy(statusMessage = "Like failed: ${err.message}") }
-                }
+                .onFailure { err -> _state.update { it.copy(statusMessage = "Like failed: ${err.message}") } }
         }
     }
 
-    fun toggleShuffle() {
-        _state.update { it.copy(shuffle = !it.shuffle) }
+    // --- Audio controls ---
+    fun setPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.0f)
+        prefs.playbackSpeed = clamped
+        mediaController?.playbackParameters = PlaybackParameters(clamped)
+        _state.update { it.copy(playbackSpeed = clamped) }
     }
 
-    fun cycleRepeat() {
-        _state.update { it.copy(repeatMode = it.repeatMode.next()) }
+    fun setCrossfadeSecs(secs: Int) {
+        val clamped = secs.coerceIn(0, 12)
+        prefs.crossfadeSecs = clamped
+        _state.update { it.copy(crossfadeSecs = clamped) }
     }
 
-    fun cycleTheme() {
-        val next = _state.value.themeMode.next()
-        prefs.themeMode = next
-        _state.update { it.copy(themeMode = next) }
+    fun setNormalizeAudio(enabled: Boolean) {
+        prefs.normalizeAudio = enabled
+        AudioFxController.applyNormalize(enabled)
+        _state.update { it.copy(normalizeAudio = enabled) }
     }
 
-    fun setTheme(mode: ThemeMode) {
-        prefs.themeMode = mode
-        _state.update { it.copy(themeMode = mode) }
+    fun setEqPreset(preset: EqPreset) {
+        prefs.eqPreset = preset
+        prefs.eqBands = preset.bands
+        AudioFxController.applyBands(preset.bands)
+        _state.update { it.copy(eqPreset = preset, eqBands = preset.bands) }
     }
 
+    fun setEqBand(index: Int, value: Int) {
+        val bands = _state.value.eqBands.toMutableList()
+        if (index !in bands.indices) return
+        bands[index] = value.coerceIn(-6, 6)
+        prefs.eqBands = bands
+        AudioFxController.applyBands(bands)
+        _state.update { it.copy(eqBands = bands) }
+    }
+
+    fun setBassBoost(strength: Int) {
+        val v = strength.coerceIn(0, 1000)
+        prefs.bassBoost = v
+        AudioFxController.applyBassBoost(v)
+        _state.update { it.copy(bassBoost = v) }
+    }
+
+    fun setVirtualizer(strength: Int) {
+        val v = strength.coerceIn(0, 1000)
+        prefs.virtualizer = v
+        AudioFxController.applyVirtualizer(v)
+        _state.update { it.copy(virtualizer = v) }
+    }
+
+    fun setPreampMb(gainMb: Int) {
+        val v = gainMb.coerceIn(0, 800)
+        prefs.preampMb = v
+        AudioFxController.applyPreampMb(v)
+        _state.update { it.copy(preampMb = v) }
+    }
+
+    fun resetAudioFx() {
+        setEqPreset(EqPreset.FLAT)
+        setBassBoost(0)
+        setVirtualizer(0)
+        setPreampMb(0)
+    }
+
+    fun shareTrackCard(track: Track) {
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            runCatching {
+                ShareCardHelper.shareTrackCard(ctx, track)
+            }.onFailure { err ->
+                _state.update { it.copy(statusMessage = "Share failed: ${err.message}") }
+            }
+        }
+    }
+
+    fun setSleepTimer(minutes: Int) {
+        sleepJob?.cancel()
+        if (minutes <= 0) {
+            _state.update { it.copy(sleepMinutesRemaining = 0, statusMessage = "Sleep timer off") }
+            return
+        }
+        _state.update { it.copy(sleepMinutesRemaining = minutes, statusMessage = "Sleep timer: ${minutes}m") }
+        sleepJob = viewModelScope.launch {
+            var left = minutes
+            while (left > 0) {
+                delay(60_000L)
+                left--
+                _state.update { it.copy(sleepMinutesRemaining = left) }
+            }
+            mediaController?.pause()
+            _state.update { it.copy(statusMessage = "Paused by sleep timer") }
+        }
+    }
+
+    fun toggleShuffle() { _state.update { it.copy(shuffle = !it.shuffle) } }
+    fun cycleRepeat() { _state.update { it.copy(repeatMode = it.repeatMode.next()) } }
+    fun setTheme(mode: ThemeMode) { prefs.themeMode = mode; _state.update { it.copy(themeMode = mode) } }
     fun setAudioQuality(quality: AudioQuality) {
         prefs.audioQuality = quality
-        _state.update {
-            it.copy(
-                audioQuality = quality,
-                statusMessage = "Audio quality: ${quality.label}",
-            )
-        }
+        _state.update { it.copy(audioQuality = quality, statusMessage = "Audio quality: ${quality.label}") }
     }
-
-    fun cycleVisualizerMode() {
-        val next = _state.value.visualizerMode.next()
+    fun setShowNowPlaying(show: Boolean) { _state.update { it.copy(showNowPlaying = show) } }
+    fun toggleLyricsInPlayer() { _state.update { it.copy(showLyricsInPlayer = !it.showLyricsInPlayer) } }
+    fun toggleCavaInPlayer() { _state.update { it.copy(showCavaInPlayer = !it.showCavaInPlayer) } }
+    fun cycleCavaMode() {
+        val next = _state.value.cavaMode.next()
         prefs.visualizerMode = next
-        _state.update { it.copy(visualizerMode = next) }
+        _state.update { it.copy(cavaMode = next) }
     }
-
-    fun setShowNowPlaying(show: Boolean) {
-        _state.update { it.copy(showNowPlaying = show) }
-    }
-
-    fun toggleLyricsInPlayer() {
-        _state.update { it.copy(showLyricsInPlayer = !it.showLyricsInPlayer) }
-    }
-
-    fun setShowQueueSheet(show: Boolean) {
-        _state.update { it.copy(showQueueSheet = show) }
-    }
+    fun setShowQueueSheet(show: Boolean) { _state.update { it.copy(showQueueSheet = show) } }
+    fun setShowAudioSheet(show: Boolean) { _state.update { it.copy(showAudioSheet = show) } }
+    fun setShowRewindSheet(show: Boolean) { _state.update { it.copy(showRewindSheet = show) } }
+    fun clearStatus() { _state.update { it.copy(statusMessage = null) } }
 
     fun downloadTrack(track: Track) {
+        if (track.isLocal) {
+            _state.update { it.copy(statusMessage = "Already a local file") }
+            return
+        }
         val client = api ?: return
         if (track.id in _state.value.downloadingIds) return
         val quality = _state.value.audioQuality
@@ -727,45 +1224,40 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
 
         _state.update { it.copy(downloadingIds = it.downloadingIds + track.id) }
         viewModelScope.launch {
-            val streamRes = client.getStreamUrl(track.id, quality)
-            val saveRes = streamRes.mapCatching { (url, label) ->
+            val res = client.getStreamUrl(track.id, quality).mapCatching { (url, label) ->
                 TrackDownloader.save(context, track, url, label).getOrThrow()
             }
-            saveRes
-                .onSuccess { result ->
-                    val message = when (result) {
-                        is DownloadResult.Saved -> "Saved to Music/zvu/${result.displayName}"
-                        is DownloadResult.AlreadyExists -> "Already saved in Music/zvu/"
-                    }
-                    _state.update {
-                        it.copy(
-                            downloadingIds = it.downloadingIds - track.id,
-                            downloadedIds = it.downloadedIds + track.id,
-                            statusMessage = message,
-                        )
-                    }
+            res.onSuccess { result ->
+                val message = when (result) {
+                    is DownloadResult.Saved -> "Saved to Music/zvu/${result.displayName}"
+                    is DownloadResult.AlreadyExists -> "Already saved in Music/zvu/"
                 }
-                .onFailure { err ->
-                    _state.update {
-                        it.copy(
-                            downloadingIds = it.downloadingIds - track.id,
-                            statusMessage = "Download failed: ${err.message}",
-                        )
-                    }
+                _state.update {
+                    it.copy(
+                        downloadingIds = it.downloadingIds - track.id,
+                        downloadedIds = it.downloadedIds + track.id,
+                        statusMessage = message,
+                    )
                 }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        downloadingIds = it.downloadingIds - track.id,
+                        statusMessage = "Download failed: ${err.message}",
+                    )
+                }
+            }
         }
-    }
-
-    fun clearStatus() {
-        _state.update { it.copy(statusMessage = null) }
     }
 
     override fun onCleared() {
         MediaTransportBridge.onNext = null
         MediaTransportBridge.onPrevious = null
+        MediaTransportBridge.onPlayPause = null
         positionJob?.cancel()
         playTrackJob?.cancel()
         lyricsJob?.cancel()
+        sleepJob?.cancel()
         mediaController?.removeListener(playerListener)
         mediaController?.release()
         super.onCleared()

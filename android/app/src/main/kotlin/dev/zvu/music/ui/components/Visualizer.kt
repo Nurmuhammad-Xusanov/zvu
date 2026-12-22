@@ -15,6 +15,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -70,11 +71,14 @@ private fun rememberSyncedSpectrumTick(): Int {
         var lastNs = 0L
         while (true) {
             withFrameNanos { nowNs ->
-                val dtSec = if (lastNs == 0L) 1f / 60f
-                else ((nowNs - lastNs) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
-                lastNs = nowNs
-                SpectrumBus.advanceTo(nowNs, dtSec)
-                frameTick++
+                // Cap updates to ~60 FPS even on 120 Hz screens (halves GPU/GL mtrack usage!)
+                if (lastNs == 0L || (nowNs - lastNs) >= 16_000_000L) {
+                    val dtSec = if (lastNs == 0L) 1f / 60f
+                    else ((nowNs - lastNs) / 1_000_000_000f).coerceIn(0.008f, 0.05f)
+                    lastNs = nowNs
+                    SpectrumBus.advanceTo(nowNs, dtSec)
+                    frameTick++
+                }
             }
         }
     }
@@ -119,127 +123,130 @@ fun SpectrumVisualizer(
         modifier.fillMaxWidth()
     }
 
-    Canvas(modifier = sizedModifier.then(clickModifier)) {
-        val _ignored = frameTick
-        val leftBars = SpectrumBus.leftBars
-        val rightBars = SpectrumBus.rightBars
-        val leftPeaks = SpectrumBus.leftPeaks
-        val rightPeaks = SpectrumBus.rightPeaks
-
-        val count = SpectrumBus.BAR_COUNT
-        val gap = size.width * 0.011f
-        val totalGap = gap * (count - 1)
-        val barWidth = ((size.width - totalGap) / count).coerceAtLeast(2f)
-        val w = size.width
-        val h = size.height
-
-        // Exact ~/.config/cava/themes/omarchy vertical gradient
-        val barBrush: Brush = if (useOmarchyGradient) {
-            if (isDark) {
-                Brush.verticalGradient(
-                    colors = listOf(
-                        Color(0xFFC6C6C6),
-                        Color(0xFFAAAAAA),
-                        Color(0xFF8D8D8D),
-                        Color(0xFF636363),
-                        Color(0xFF474747),
-                        Color(0xFF2A2A2A),
-                    ),
-                    startY = 0f,
-                    endY = h,
-                )
-            } else {
-                Brush.verticalGradient(
-                    colors = listOf(
-                        Color(0xFF1A1A1A),
-                        Color(0xFF3A3A3A),
-                        Color(0xFF5E5E5E),
-                        Color(0xFF888888),
-                        Color(0xFFACACAC),
-                        Color(0xFFC8C8C8),
-                    ),
-                    startY = 0f,
-                    endY = h,
-                )
-            }
-        } else {
-            Brush.verticalGradient(listOf(barColor, barColor))
-        }
-
-        when (mode) {
-            VisualizerMode.BARS -> {
-                // Sharp rectangular terminal cava bars + tiny square peak-hold dots
-                for (i in 0 until count) {
-                    val v = stereoReversedSample(leftBars, rightBars, i, count).coerceIn(0f, 1f)
-                    val p = stereoReversedSample(leftPeaks, rightPeaks, i, count).coerceIn(0f, 1f)
-                    val x = i * (barWidth + gap)
-                    val barH = (v * h).coerceAtLeast(3f)
-                    drawRect(
-                        brush = barBrush,
-                        topLeft = Offset(x, h - barH),
-                        size = Size(barWidth, barH),
-                    )
-                    if (p > v + 0.04f && p > 0.08f) {
-                        val peakSize = barWidth.coerceAtMost(6f)
-                        val peakY = (h - p * h - peakSize - 2f).coerceIn(0f, h - peakSize)
-                        drawRect(
-                            color = peakColor.copy(alpha = 0.78f),
-                            topLeft = Offset(x + (barWidth - peakSize) / 2f, peakY),
-                            size = Size(peakSize, peakSize),
+    Canvas(
+        modifier = sizedModifier
+            .then(clickModifier)
+            .drawWithCache {
+                // Cache vertical gradient shader once per size/theme (prevents 120 FPS Skia GPU spike!)
+                val cachedBrush: Brush = if (useOmarchyGradient) {
+                    if (isDark) {
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color(0xFFC6C6C6),
+                                Color(0xFFAAAAAA),
+                                Color(0xFF8D8D8D),
+                                Color(0xFF636363),
+                                Color(0xFF474747),
+                                Color(0xFF2A2A2A),
+                            ),
+                            startY = 0f,
+                            endY = size.height,
+                        )
+                    } else {
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color(0xFF1A1A1A),
+                                Color(0xFF3A3A3A),
+                                Color(0xFF5E5E5E),
+                                Color(0xFF888888),
+                                Color(0xFFACACAC),
+                                Color(0xFFC8C8C8),
+                            ),
+                            startY = 0f,
+                            endY = size.height,
                         )
                     }
+                } else {
+                    Brush.verticalGradient(listOf(barColor, barColor))
                 }
-            }
+                onDrawBehind {
+                    val _ignored = frameTick
+                    val leftBars = SpectrumBus.leftBars
+                    val rightBars = SpectrumBus.rightBars
+                    val leftPeaks = SpectrumBus.leftPeaks
+                    val rightPeaks = SpectrumBus.rightPeaks
+                    val count = SpectrumBus.BAR_COUNT
+                    val gap = size.width * 0.011f
+                    val totalGap = gap * (count - 1)
+                    val barWidth = ((size.width - totalGap) / count).coerceAtLeast(2f)
+                    val w = size.width
+                    val h = size.height
 
-            VisualizerMode.MIRROR -> {
-                val midY = h / 2f
-                for (i in 0 until count) {
-                    val v = stereoReversedSample(leftBars, rightBars, i, count).coerceIn(0f, 1f)
-                    val x = i * (barWidth + gap)
-                    val halfH = (v * midY * 0.96f).coerceAtLeast(1.5f)
-                    drawRect(
-                        brush = barBrush,
-                        topLeft = Offset(x, midY - halfH),
-                        size = Size(barWidth, halfH * 2f),
-                    )
-                }
-                drawLine(
-                    color = peakColor.copy(alpha = 0.25f),
-                    start = Offset(0f, midY),
-                    end = Offset(w, midY),
-                    strokeWidth = 1.2f,
-                )
-            }
+                    when (mode) {
+                        VisualizerMode.BARS -> {
+                            for (i in 0 until count) {
+                                val v = stereoReversedSample(leftBars, rightBars, i, count).coerceIn(0f, 1f)
+                                val p = stereoReversedSample(leftPeaks, rightPeaks, i, count).coerceIn(0f, 1f)
+                                val x = i * (barWidth + gap)
+                                val barH = (v * h).coerceAtLeast(3f)
+                                drawRect(
+                                    brush = cachedBrush,
+                                    topLeft = Offset(x, h - barH),
+                                    size = Size(barWidth, barH),
+                                )
+                                if (p > v + 0.04f && p > 0.08f) {
+                                    val peakSize = barWidth.coerceAtMost(6f)
+                                    val peakY = (h - p * h - peakSize - 2f).coerceIn(0f, h - peakSize)
+                                    drawRect(
+                                        color = peakColor.copy(alpha = 0.78f),
+                                        topLeft = Offset(x + (barWidth - peakSize) / 2f, peakY),
+                                        size = Size(peakSize, peakSize),
+                                    )
+                                }
+                            }
+                        }
 
-            VisualizerMode.BLOCKS -> {
-                val rows = 16
-                val rowGap = 2.5.dp.toPx()
-                val blockH = ((h - rowGap * (rows - 1)) / rows).coerceAtLeast(2f)
-                for (i in 0 until count) {
-                    val v = stereoReversedSample(leftBars, rightBars, i, count).coerceIn(0f, 1f)
-                    val filledRows = ceil(v * rows).toInt().coerceIn(0, rows)
-                    val x = i * (barWidth + gap)
-                    for (r in 0 until rows) {
-                        val y = h - (r + 1) * blockH - r * rowGap
-                        val active = r < filledRows
-                        if (active) {
-                            drawRect(
-                                brush = barBrush,
-                                topLeft = Offset(x, y),
-                                size = Size(barWidth, blockH),
+                        VisualizerMode.MIRROR -> {
+                            val midY = h / 2f
+                            for (i in 0 until count) {
+                                val v = stereoReversedSample(leftBars, rightBars, i, count).coerceIn(0f, 1f)
+                                val x = i * (barWidth + gap)
+                                val halfH = (v * midY * 0.96f).coerceAtLeast(1.5f)
+                                drawRect(
+                                    brush = cachedBrush,
+                                    topLeft = Offset(x, midY - halfH),
+                                    size = Size(barWidth, halfH * 2f),
+                                )
+                            }
+                            drawLine(
+                                color = peakColor.copy(alpha = 0.25f),
+                                start = Offset(0f, midY),
+                                end = Offset(w, midY),
+                                strokeWidth = 1.2f,
                             )
-                        } else {
-                            drawRect(
-                                color = peakColor.copy(alpha = 0.10f),
-                                topLeft = Offset(x, y),
-                                size = Size(barWidth, blockH),
-                            )
+                        }
+
+                        VisualizerMode.BLOCKS -> {
+                            val rows = 16
+                            val rowGap = 2.5.dp.toPx()
+                            val blockH = ((h - rowGap * (rows - 1)) / rows).coerceAtLeast(2f)
+                            for (i in 0 until count) {
+                                val v = stereoReversedSample(leftBars, rightBars, i, count).coerceIn(0f, 1f)
+                                val filledRows = ceil(v * rows).toInt().coerceIn(0, rows)
+                                val x = i * (barWidth + gap)
+                                for (r in 0 until rows) {
+                                    val y = h - (r + 1) * blockH - r * rowGap
+                                    val active = r < filledRows
+                                    if (active) {
+                                        drawRect(
+                                            brush = cachedBrush,
+                                            topLeft = Offset(x, y),
+                                            size = Size(barWidth, blockH),
+                                        )
+                                    } else {
+                                        drawRect(
+                                            color = peakColor.copy(alpha = 0.10f),
+                                            topLeft = Offset(x, y),
+                                            size = Size(barWidth, blockH),
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-    }
+            },
+    ) {}
 }
 
 /**

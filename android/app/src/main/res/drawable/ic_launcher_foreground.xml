@@ -3,7 +3,7 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Minimal monochrome spectrum bars representing zvu -->
+    <!-- Original zvu monochrome 5-bar waveform icon -->
     <path android:fillColor="#FFFFFF" android:pathData="M30,48h6v12h-6z" />
     <path android:fillColor="#FFFFFF" android:pathData="M40,36h6v36h-6z" />
     <path android:fillColor="#FFFFFF" android:pathData="M51,28h6v52h-6z" />
