@@ -36,6 +36,8 @@ cp target/release/zvu ~/.local/bin/
 
 ## Android app
 
+![zvu android](assets/zvu-android.png)
+
 The Android client targets Android 16 (API 36, `minSdk 26`) and keeps memory usage low by streaming audio with a 4 MB buffer, sharing a single OkHttp pool, and caching covers as `RGB_565` with a 6 MB cap.
 
 What's in it:
