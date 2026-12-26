@@ -96,6 +96,7 @@ data class RewindStats(
 enum class ThemeMode(val key: String, val label: String) {
     ADAPTIVE("adaptive", "Adaptive"),
     VANTABLACK("vantablack", "Vantablack"),
+    DREAMCORE("dreamcore", "Dreamcore"),
     WHITE("white", "White");
 
     fun next(): ThemeMode = entries[(ordinal + 1) % entries.size]
@@ -149,11 +150,15 @@ enum class EqPreset(val key: String, val label: String, val bands: List<Int>) {
     NIGHT("night", "Night", listOf(2, 2, 1, 0, -1, -1, -2, -3, -4, -4)),
     ROCK("rock", "Rock", listOf(5, 4, 2, 0, -1, -1, 1, 3, 4, 5)),
     ELECTRONIC("electronic", "Electro", listOf(6, 5, 2, 0, -1, 1, 2, 4, 5, 6)),
-    ACOUSTIC("acoustic", "Acoustic", listOf(2, 2, 1, 0, 0, 1, 2, 3, 3, 2));
+    ACOUSTIC("acoustic", "Acoustic", listOf(2, 2, 1, 0, 0, 1, 2, 3, 3, 2)),
+    CUSTOM("custom", "Custom", emptyList());
 
     companion object {
         fun fromKey(key: String?): EqPreset =
             entries.firstOrNull { it.key == key } ?: FLAT
+
+        fun matchBands(bands: List<Int>): EqPreset =
+            entries.firstOrNull { it != CUSTOM && it.bands == bands } ?: CUSTOM
     }
 }
 

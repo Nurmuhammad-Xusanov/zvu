@@ -92,15 +92,15 @@ class MusicPlaybackService : MediaSessionService() {
             }
         }
 
-        // Strict audio buffer cap for minimal native RAM usage (~4 MB vs ~50 MB default)
+        // Ultra-low audio buffer cap for minimal native RAM (~1 MB ≈ 26–60s buffered audio!)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 15_000,
-                /* maxBufferMs = */ 30_000,
-                /* bufferForPlaybackMs = */ 1_500,
-                /* bufferForPlaybackAfterRebufferMs = */ 3_000,
+                /* minBufferMs = */ 8_000,
+                /* maxBufferMs = */ 15_000,
+                /* bufferForPlaybackMs = */ 1_000,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_000,
             )
-            .setTargetBufferBytes(4 * 1024 * 1024)
+            .setTargetBufferBytes(1 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 

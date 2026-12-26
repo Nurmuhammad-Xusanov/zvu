@@ -155,6 +155,12 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
     private var currentTrackStartedFromWave = false
     private var pendingSeekTargetMs: Long? = null
     private var pendingSeekUntilMs: Long = 0L
+    private var autoAdvancedFadeIn: Boolean = false
+    // Track-ID-based deterministic shuffle & back/forward history (survives reorder, delete, Wave append!)
+    private val playBackStack = ArrayDeque<String>()
+    private val playForwardStack = ArrayDeque<String>()
+    private val shuffleBag = ArrayDeque<String>()
+    private val maxHistoryDepth = 100
 
     private val _state = MutableStateFlow(
         ZvuUiState(
@@ -165,7 +171,7 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
             playbackSpeed = prefs.playbackSpeed,
             crossfadeSecs = prefs.crossfadeSecs,
             normalizeAudio = prefs.normalizeAudio,
-            eqPreset = prefs.eqPreset,
+            eqPreset = EqPreset.matchBands(prefs.eqBands),
             eqBands = prefs.eqBands,
             bassBoost = prefs.bassBoost,
             virtualizer = prefs.virtualizer,
@@ -279,17 +285,27 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
                         pendingSeekTargetMs = null
                         rawPos
                     }
-                    // Lightweight single-player crossfade volume ramp
+                    // Smooth equal-power crossfade: fade-out at track end, fade-in ONLY on auto-advance (never silent on manual play!)
                     val fadeMs = _state.value.crossfadeSecs * 1000L
                     if (fadeMs > 0L && dur > fadeMs * 2 && controller.isPlaying) {
                         val remaining = dur - pos
                         val targetVol = when {
-                            pos < fadeMs -> (pos.toFloat() / fadeMs).coerceIn(0.05f, 1f)
-                            remaining < fadeMs -> (remaining.toFloat() / fadeMs).coerceIn(0.05f, 1f)
-                            else -> 1f
+                            autoAdvancedFadeIn && pos < fadeMs -> {
+                                val t = (pos.toFloat() / fadeMs).coerceIn(0f, 1f)
+                                kotlin.math.sin(t * kotlin.math.PI / 2.0).toFloat().coerceIn(0.18f, 1f)
+                            }
+                            remaining < fadeMs -> {
+                                val t = (remaining.toFloat() / fadeMs).coerceIn(0f, 1f)
+                                kotlin.math.sin(t * kotlin.math.PI / 2.0).toFloat().coerceIn(0.08f, 1f)
+                            }
+                            else -> {
+                                autoAdvancedFadeIn = false
+                                1f
+                            }
                         }
                         controller.volume = targetVol
                     } else if (controller.volume < 0.99f) {
+                        autoAdvancedFadeIn = false
                         controller.volume = 1f
                     }
                     _state.update {
@@ -300,7 +316,7 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                 }
-                delay(200L)
+                delay(if (controller?.isPlaying == true) 250L else 800L)
             }
         }
     }
@@ -358,6 +374,10 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
     fun signOut() {
         prefs.clearToken()
         api = null
+        playBackStack.clear()
+        playForwardStack.clear()
+        shuffleBag.clear()
+        dev.zvu.music.data.CoverLoader.trimMemory()
         MediaTransportBridge.clear()
         mediaController?.stop()
         mediaController?.clearMediaItems()
@@ -843,17 +863,37 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // --- Playback & Queue ---
+    private fun pushHistory(stack: ArrayDeque<String>, trackId: String) {
+        if (stack.lastOrNull() == trackId) return
+        stack.addLast(trackId)
+        while (stack.size > maxHistoryDepth) stack.removeFirst()
+    }
+
+    private fun refillShuffleBag(queue: List<Track>, excludeId: String?) {
+        shuffleBag.clear()
+        val ids = queue.map { it.id }.filter { it != excludeId }.distinct().shuffled()
+        ids.forEach { shuffleBag.addLast(it) }
+    }
+
     fun playFromList(tracks: List<Track>, index: Int, fromWave: Boolean = false) {
         if (tracks.isEmpty() || index !in tracks.indices) return
         currentTrackStartedFromWave = fromWave
+        val picked = tracks[index]
+        playBackStack.clear()
+        playForwardStack.clear()
+        if (_state.value.shuffle) refillShuffleBag(tracks, picked.id) else shuffleBag.clear()
         _state.update { it.copy(queue = tracks, queueIndex = index) }
-        playTrackInternal(tracks[index])
+        playTrackInternal(picked)
     }
 
     fun shufflePlayList(tracks: List<Track>, fromWave: Boolean = false) {
         if (tracks.isEmpty()) return
         val shuffled = tracks.shuffled()
         currentTrackStartedFromWave = fromWave
+        playBackStack.clear()
+        playForwardStack.clear()
+        shuffleBag.clear()
+        shuffled.drop(1).forEach { shuffleBag.addLast(it.id) }
         _state.update { it.copy(queue = shuffled, queueIndex = 0, shuffle = true) }
         playTrackInternal(shuffled.first())
     }
@@ -900,9 +940,13 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun playTrackInternal(track: Track) {
+    private fun playTrackInternal(track: Track, isAutoAdvance: Boolean = false) {
         playTrackJob?.cancel()
         lyricsJob?.cancel()
+        autoAdvancedFadeIn = isAutoAdvance && _state.value.crossfadeSecs > 0
+        if (!autoAdvancedFadeIn) {
+            mediaController?.volume = 1f
+        }
 
         val prev = _state.value.currentTrack
         val prevPlayedSecs = _state.value.positionMs / 1000.0
@@ -1011,34 +1055,89 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
         val target = ms.coerceIn(0L, _state.value.durationMs.coerceAtLeast(0L))
         pendingSeekTargetMs = target
         pendingSeekUntilMs = System.currentTimeMillis() + 1800L
+        autoAdvancedFadeIn = false
+        controller.volume = 1f
         controller.seekTo(target)
         _state.update { it.copy(positionMs = target) }
     }
 
-    fun playNext() {
+    fun playNext(isAutoAdvance: Boolean = false) {
         val s = _state.value
         if (s.queue.isEmpty()) return
-        val nextIdx = if (s.shuffle && s.queue.size > 1) {
-            s.queue.indices.filter { it != s.queueIndex }.random()
-        } else {
-            val candidate = s.queueIndex + 1
-            when {
-                candidate < s.queue.size -> candidate
-                s.repeatMode == RepeatMode.ALL -> 0
-                else -> return
+        val curId = s.currentTrack?.id ?: s.queue.getOrNull(s.queueIndex)?.id
+
+        // 1. If user stepped back with Previous, Next replays the exact track they came from!
+        var nextIdx = -1
+        while (playForwardStack.isNotEmpty() && nextIdx < 0) {
+            val fwdId = playForwardStack.removeLast()
+            if (fwdId == curId) continue
+            val idx = s.queue.indexOfFirst { it.id == fwdId }
+            if (idx >= 0) nextIdx = idx
+        }
+
+        // 2. Otherwise pick next track deterministically
+        if (nextIdx < 0) {
+            if (s.shuffle && s.queue.size > 1) {
+                // Keep only valid queued IDs inside bag and avoid immediate repeat
+                while (shuffleBag.isNotEmpty() && nextIdx < 0) {
+                    val bagId = shuffleBag.removeFirst()
+                    if (bagId == curId) continue
+                    val idx = s.queue.indexOfFirst { it.id == bagId }
+                    if (idx >= 0) nextIdx = idx
+                }
+                if (nextIdx < 0) {
+                    refillShuffleBag(s.queue, curId)
+                    while (shuffleBag.isNotEmpty() && nextIdx < 0) {
+                        val bagId = shuffleBag.removeFirst()
+                        val idx = s.queue.indexOfFirst { it.id == bagId }
+                        if (idx >= 0) nextIdx = idx
+                    }
+                }
+            } else {
+                val candidate = s.queueIndex + 1
+                nextIdx = when {
+                    candidate < s.queue.size -> candidate
+                    s.repeatMode == RepeatMode.ALL -> 0
+                    else -> return
+                }
             }
         }
+
+        if (nextIdx !in s.queue.indices) return
+        if (curId != null) pushHistory(playBackStack, curId)
         _state.update { it.copy(queueIndex = nextIdx, slideDirection = 1) }
-        playTrackInternal(s.queue[nextIdx])
+        playTrackInternal(s.queue[nextIdx], isAutoAdvance = isAutoAdvance)
     }
 
     fun playPrevious() {
         val s = _state.value
-        if (s.positionMs > 4000L || s.queue.isEmpty() || s.queueIndex <= 0) {
+        if (s.queue.isEmpty()) return
+        if (s.positionMs > 4000L) {
             seekTo(0L)
             return
         }
-        val prevIdx = s.queueIndex - 1
+        val curId = s.currentTrack?.id ?: s.queue.getOrNull(s.queueIndex)?.id
+
+        // 1. Pop the EXACT previously played track from backStack (even in Shuffle mode!)
+        var prevIdx = -1
+        while (playBackStack.isNotEmpty() && prevIdx < 0) {
+            val prevId = playBackStack.removeLast()
+            if (prevId == curId) continue
+            val idx = s.queue.indexOfFirst { it.id == prevId }
+            if (idx >= 0) prevIdx = idx
+        }
+
+        // 2. Fallback to sequential previous when history is empty
+        if (prevIdx < 0) {
+            if (s.queueIndex > 0) {
+                prevIdx = s.queueIndex - 1
+            } else {
+                seekTo(0L)
+                return
+            }
+        }
+
+        if (curId != null) pushHistory(playForwardStack, curId)
         _state.update { it.copy(queueIndex = prevIdx, slideDirection = -1) }
         playTrackInternal(s.queue[prevIdx])
     }
@@ -1055,7 +1154,7 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
             seekTo(0L)
             mediaController?.play()
         } else {
-            playNext()
+            playNext(isAutoAdvance = true)
         }
     }
 
@@ -1119,6 +1218,7 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setEqPreset(preset: EqPreset) {
+        if (preset == EqPreset.CUSTOM) return
         prefs.eqPreset = preset
         prefs.eqBands = preset.bands
         AudioFxController.applyBands(preset.bands)
@@ -1128,10 +1228,14 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
     fun setEqBand(index: Int, value: Int) {
         val bands = _state.value.eqBands.toMutableList()
         if (index !in bands.indices) return
-        bands[index] = value.coerceIn(-6, 6)
+        val clamped = value.coerceIn(-6, 6)
+        if (bands[index] == clamped) return
+        bands[index] = clamped
+        val matched = EqPreset.matchBands(bands)
+        prefs.eqPreset = matched
         prefs.eqBands = bands
         AudioFxController.applyBands(bands)
-        _state.update { it.copy(eqBands = bands) }
+        _state.update { it.copy(eqPreset = matched, eqBands = bands) }
     }
 
     fun setBassBoost(strength: Int) {
@@ -1162,11 +1266,34 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
         setPreampMb(0)
     }
 
-    fun shareTrackCard(track: Track) {
+    fun shareTrackCard(track: Track, isLyricsMode: Boolean = false) {
         val ctx = getApplication<Application>()
+        val s = _state.value
+        val showLyricsMode = isLyricsMode && s.lyrics.isNotEmpty()
+        var activeIdx = -1
+        if (showLyricsMode) {
+            for (i in s.lyrics.indices) {
+                val t = s.lyrics[i].timeMs ?: continue
+                if (t <= s.positionMs + 300L) activeIdx = i else break
+            }
+        }
+        val activeLyric = if (showLyricsMode && activeIdx in s.lyrics.indices) s.lyrics[activeIdx].text else null
+        val prevLyric = if (showLyricsMode && (activeIdx - 1) in s.lyrics.indices) s.lyrics[activeIdx - 1].text else null
+        val nextLyric = if (showLyricsMode && (activeIdx + 1) in s.lyrics.indices) s.lyrics[activeIdx + 1].text else null
+        val progFrac = if (s.durationMs > 0L) (s.positionMs.toFloat() / s.durationMs.toFloat()).coerceIn(0f, 1f) else 0.38f
+
         viewModelScope.launch {
             runCatching {
-                ShareCardHelper.shareTrackCard(ctx, track)
+                ShareCardHelper.shareTrackCard(
+                    context = ctx,
+                    track = track,
+                    qualityLabel = s.currentQualityLabel.ifBlank { s.audioQuality.shortLabel },
+                    positionMs = s.positionMs,
+                    progressFraction = progFrac,
+                    lyricLine = activeLyric,
+                    prevLyric = prevLyric,
+                    nextLyric = nextLyric,
+                )
             }.onFailure { err ->
                 _state.update { it.copy(statusMessage = "Share failed: ${err.message}") }
             }
@@ -1192,14 +1319,27 @@ class ZvuViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun toggleShuffle() { _state.update { it.copy(shuffle = !it.shuffle) } }
+    fun toggleShuffle() {
+        val s = _state.value
+        val nextShuffle = !s.shuffle
+        playForwardStack.clear()
+        if (nextShuffle) {
+            refillShuffleBag(s.queue, s.currentTrack?.id)
+        } else {
+            shuffleBag.clear()
+        }
+        _state.update { it.copy(shuffle = nextShuffle) }
+    }
     fun cycleRepeat() { _state.update { it.copy(repeatMode = it.repeatMode.next()) } }
     fun setTheme(mode: ThemeMode) { prefs.themeMode = mode; _state.update { it.copy(themeMode = mode) } }
     fun setAudioQuality(quality: AudioQuality) {
         prefs.audioQuality = quality
         _state.update { it.copy(audioQuality = quality, statusMessage = "Audio quality: ${quality.label}") }
     }
-    fun setShowNowPlaying(show: Boolean) { _state.update { it.copy(showNowPlaying = show) } }
+    fun setShowNowPlaying(show: Boolean) {
+        if (!show) dev.zvu.music.data.CoverLoader.evictLarge()
+        _state.update { it.copy(showNowPlaying = show) }
+    }
     fun toggleLyricsInPlayer() { _state.update { it.copy(showLyricsInPlayer = !it.showLyricsInPlayer) } }
     fun toggleCavaInPlayer() { _state.update { it.copy(showCavaInPlayer = !it.showCavaInPlayer) } }
     fun cycleCavaMode() {

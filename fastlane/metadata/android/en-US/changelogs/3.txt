@@ -1,0 +1,1 @@
+Added Dream theme and custom icons, refined visualizer and Story Share Card, improved cover loading and status bar spacing, and fixed playback/UI polish.

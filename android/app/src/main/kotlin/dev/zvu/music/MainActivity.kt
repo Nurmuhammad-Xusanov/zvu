@@ -31,11 +31,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        dev.zvu.music.player.SpectrumBus.processingEnabled = true
+    }
+
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+        if (level >= TRIM_MEMORY_UI_HIDDEN || level >= TRIM_MEMORY_BACKGROUND) {
             CoverLoader.trimMemory()
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        dev.zvu.music.player.SpectrumBus.processingEnabled = false
+        CoverLoader.trimToMinimum()
     }
 
     private fun requestNotificationPermissionIfNeeded() {

@@ -10,8 +10,11 @@ There's also a lightweight Android app in [`android/`](android/) built with Kotl
 
 ## What it does
 
-- Streams **My Wave** (auto-fetches the next batch before the queue runs out), **Liked** tracks, **Playlists**, and **Search**.
+- Streams My Wave (auto-fetches the next batch before the queue runs out and skips duplicates), Liked tracks, Playlists, and Search.
 - Pure Rust audio playback (`rodio` + `symphonia` for MP3/AAC/FLAC/OGG) with seeking and volume control.
+- MPRIS2 D-Bus integration for hardware media keys, lock-screen controls, and `playerctl`.
+- Clickable player bar (previous, play/pause, next, and seek bar) plus scroll-wheel list navigation.
+- Responsive player bar that trims timestamps and status text on narrow terminals, with accurate play/pause icons.
 - Embeds `cava` directly in the UI with 3 modes (bars with peak-hold, mirrored waveform, blocks).
 - Renders album covers via Sixel / Kitty graphics (falls back to half-blocks on terminals without pixel support).
 - Synced LRC lyrics with a fullscreen focus mode (`z`).
@@ -36,35 +39,42 @@ cp target/release/zvu ~/.local/bin/
 
 ## Android app
 
-![zvu android](assets/zvu-android.png)
+| Wave | Now Playing | Visualizer |
+| --- | --- | --- |
+| ![My Wave](assets/android-wave.png) | ![Now Playing](assets/android-player.png) | ![Visualizer](assets/android-visualizer.png) |
+
+| Home | Library | Settings |
+| --- | --- | --- |
+| ![Home](assets/android-home.png) | ![Library](assets/android-library.png) | ![Settings](assets/android-settings.png) |
 
 The Android client targets Android 16 (API 36, `minSdk 26`) and keeps memory usage low by streaming audio with a 4 MB buffer, sharing a single OkHttp pool, and caching covers as `RGB_565` with a 6 MB cap.
 
 What's in it:
-- My Wave with a smooth circular visualizer and mood/activity/style/language filters, plus dislike.
+- My Wave with a circular visualizer, mood/activity/style/language filters, and dislike.
 - Home feed (daily mixes, new releases, chart), Liked, Playlists (create, rename, delete, add tracks), History, Search (tracks, artists, albums, playlists), and Queue (reorder/remove).
-- Clickable Artist and Album pages, including local listening time per artist and a private **zvu Rewind** summary.
-- Private local audio import (MP3/FLAC with embedded cover art) — visible only inside `zvu`, assignable to Liked or any playlist.
-- Full-screen background cava-style visualizer on Now Playing (double-tap the cover to toggle, persists across tracks).
+- Clickable Artist and Album pages, with local listening time per artist and a private zvu Rewind summary.
+- Private local audio import (MP3/FLAC with embedded cover art) kept inside `zvu`, ready to add to Liked or any playlist.
+- Full-screen cava-style visualizer on Now Playing (double-tap the cover to toggle, persists across tracks).
 - 10-band EQ (`31 Hz – 16 kHz`), bass boost, stereo/virtualizer, preamp, volume normalization, crossfade (`0–12s`), playback speed (`0.5x–2x`), and sleep timer.
 - Synced LRC lyrics (tap any line to seek).
 - Save tracks directly to `Music/zvu/` via MediaStore (no storage permission needed on Android 10+).
-- Minimal Story Share Card with real album art for Telegram / Instagram Stories.
+- Minimal Story Share Card with album art for Telegram / Instagram Stories.
 - Monochrome home screen widget (`4×1`), background playback with lock-screen, Bluetooth, and status bar controls.
 - Adaptive, Vantablack, and White themes, plus `64k` / `128k` / `192k` / `320k` / `FLAC` quality options.
+- Cleaned up top status bar spacing (removed duplicate inset padding).
 - No analytics, no ads, `allowBackup="false"`.
 
 ### Download
 
-Grab the latest APK from [Releases](https://github.com/Nurmuhammad-Xusanov/zvu/releases/latest) (`zvu-v0.2.0.apk`, ~3.1 MB) or install it with `adb`:
+Grab the latest APK from [Releases](https://github.com/Nurmuhammad-Xusanov/zvu/releases/latest) (`zvu-v0.2.1.apk`, ~3.1 MB) or install it with `adb`:
 
 ```bash
-adb install -r zvu-v0.2.0.apk
+adb install -r zvu-v0.2.1.apk
 ```
 
-For automatic updates, add the GitHub repo URL to **Obtainium**.
+For automatic updates, add the GitHub repo URL to **Obtainium**. Fastlane and F-Droid metadata are in [`fastlane/`](fastlane/) and [`.fdroid/`](.fdroid/) (tagged `NonFreeNet` because playback goes through Yandex Music).
 
-| Metric | Official Yandex Music | zvu v0.2.0 |
+| Metric | Official Yandex Music | zvu v0.2.1 |
 | --- | --- | --- |
 | APK size | ~150+ MB | **3.1 MB** |
 | Cold launch | ~1–2 s | **~280 ms** |
@@ -110,7 +120,7 @@ You need an active Yandex Plus subscription for full track playback.
 
 ## Controls
 
-Press `h` inside the desktop app anytime to open the controls overlay.
+Press `h` inside the desktop app anytime to open the controls overlay. You can also click the previous, play/pause, next, and seek bar controls with a mouse, or use the scroll wheel to move through lists.
 
 | Key | Action |
 | --- | --- |

@@ -25,6 +25,9 @@ object SpectrumBus {
     @Volatile
     var isAudioActive: Boolean = false
 
+    @Volatile
+    var processingEnabled: Boolean = true
+
     // Latest raw FFT target buffers written by audio thread (double-buffered, zero allocations)
     private val targetL = FloatArray(HALF_BARS)
     private val targetR = FloatArray(HALF_BARS)
@@ -217,6 +220,13 @@ class FftAudioProcessor : BaseAudioProcessor() {
     override fun queueInput(inputBuffer: ByteBuffer) {
         val remaining = inputBuffer.remaining()
         if (remaining == 0) return
+
+        if (!SpectrumBus.processingEnabled) {
+            val out = replaceOutputBuffer(remaining)
+            out.put(inputBuffer)
+            out.flip()
+            return
+        }
 
         val duplicate = inputBuffer.duplicate().order(inputBuffer.order())
         if (encoding == C.ENCODING_PCM_16BIT) {

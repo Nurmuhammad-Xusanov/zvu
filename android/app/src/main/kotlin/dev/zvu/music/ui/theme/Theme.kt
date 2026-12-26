@@ -6,6 +6,8 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -31,6 +33,30 @@ private val VantablackColors = darkColorScheme(
     outline = Color(0xFF2E2E2E),
     outlineVariant = Color(0xFF1E1E1E),
     error = Color(0xFFFF6B6B),
+    onError = Color(0xFF000000),
+)
+
+val DreamPearl = Color(0xFFC8D8FF)
+val LocalDreamcore = compositionLocalOf { false }
+
+private val DreamcoreColors = darkColorScheme(
+    primary = Color(0xFFFFFFFF),
+    onPrimary = Color(0xFF050608),
+    primaryContainer = Color(0xFF141720),
+    onPrimaryContainer = Color(0xFFFFFFFF),
+    secondary = Color(0xFFDDE5F8),
+    onSecondary = Color(0xFF050608),
+    secondaryContainer = Color(0xFF12151D),
+    onSecondaryContainer = Color(0xFFFFFFFF),
+    background = Color(0xFF000000),
+    onBackground = Color(0xFFFFFFFF),
+    surface = Color(0xFF06070A),
+    onSurface = Color(0xFFFFFFFF),
+    surfaceVariant = Color(0xFF0F1117),
+    onSurfaceVariant = Color(0xFF8C94A4),
+    outline = Color(0xFF282D3A),
+    outlineVariant = Color(0xFF191D26),
+    error = Color(0xFFFF7A8A),
     onError = Color(0xFF000000),
 )
 
@@ -91,16 +117,23 @@ fun ZvuTheme(
     mode: ThemeMode,
     content: @Composable () -> Unit,
 ) {
+    val isDreamcore = mode == ThemeMode.DREAMCORE
     val isDark = when (mode) {
         ThemeMode.ADAPTIVE -> isSystemInDarkTheme()
-        ThemeMode.VANTABLACK -> true
+        ThemeMode.VANTABLACK, ThemeMode.DREAMCORE -> true
         ThemeMode.WHITE -> false
     }
-    val colors = if (isDark) VantablackColors else WhiteColors
+    val colors = when {
+        isDreamcore -> DreamcoreColors
+        isDark -> VantablackColors
+        else -> WhiteColors
+    }
 
-    MaterialTheme(
-        colorScheme = colors,
-        typography = ZvuTypography,
-        content = content,
-    )
+    CompositionLocalProvider(LocalDreamcore provides isDreamcore) {
+        MaterialTheme(
+            colorScheme = colors,
+            typography = ZvuTypography,
+            content = content,
+        )
+    }
 }
