@@ -16,3 +16,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked || cargo check
       - run: cargo test
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zvu-windows-x86_64
+          path: target/release/zvu.exe

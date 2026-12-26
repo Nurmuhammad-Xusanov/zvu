@@ -19,9 +19,14 @@ pub struct CavaStream {
 impl CavaStream {
     pub fn start(bars: usize) -> Self {
         let pid = std::process::id();
-        let config_path = PathBuf::from(format!("/tmp/zvu-cava-{pid}.conf"));
+        let config_path = std::env::temp_dir().join(format!("zvu-cava-{pid}.conf"));
+        let raw_target = if cfg!(windows) {
+            "stdout"
+        } else {
+            "/dev/stdout"
+        };
         let config_content = format!(
-            "[general]\nframerate = 60\nbars = {bars}\nautosens = 1\n\n[smoothing]\nintegral = 70\ngravity = 130\n\n[output]\nmethod = raw\nraw_target = /dev/stdout\ndata_format = ascii\nascii_max_range = 100\nbar_delimiter = 59\n"
+            "[general]\nframerate = 60\nbars = {bars}\nautosens = 1\n\n[smoothing]\nintegral = 70\ngravity = 130\n\n[output]\nmethod = raw\nraw_target = {raw_target}\ndata_format = ascii\nascii_max_range = 100\nbar_delimiter = 59\n"
         );
         let _ = std::fs::write(&config_path, config_content);
 

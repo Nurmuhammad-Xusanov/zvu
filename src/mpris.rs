@@ -1,14 +1,24 @@
+#[cfg(unix)]
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::sync::{Arc, RwLock};
 use tokio::sync::mpsc;
+#[cfg(unix)]
 use zbus::connection::Builder;
+#[cfg(unix)]
 use zbus::fdo;
+#[cfg(unix)]
 use zbus::interface;
+#[cfg(unix)]
 use zbus::object_server::SignalEmitter;
+#[cfg(unix)]
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Str, Value};
+#[cfg(unix)]
 use zbus::Connection;
 
+#[cfg(unix)]
 const OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
+#[cfg(unix)]
 const PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
 
 #[derive(Debug, Clone)]
@@ -70,6 +80,7 @@ impl Default for MprisSnapshot {
     }
 }
 
+#[cfg(unix)]
 impl MprisSnapshot {
     fn metadata_equal(&self, other: &Self) -> bool {
         self.track_id == other.track_id
@@ -81,10 +92,12 @@ impl MprisSnapshot {
     }
 }
 
+#[cfg(unix)]
 struct MprisRoot {
     cmd_tx: mpsc::UnboundedSender<MprisCmd>,
 }
 
+#[cfg(unix)]
 #[interface(name = "org.mpris.MediaPlayer2")]
 impl MprisRoot {
     async fn raise(&self) {}
@@ -129,11 +142,13 @@ impl MprisRoot {
     }
 }
 
+#[cfg(unix)]
 struct MprisPlayer {
     state: Arc<RwLock<MprisSnapshot>>,
     cmd_tx: mpsc::UnboundedSender<MprisCmd>,
 }
 
+#[cfg(unix)]
 fn build_metadata(snap: &MprisSnapshot) -> HashMap<String, OwnedValue> {
     let mut map = HashMap::new();
     let Some(raw_id) = snap.track_id.as_deref() else {
@@ -183,6 +198,7 @@ fn build_metadata(snap: &MprisSnapshot) -> HashMap<String, OwnedValue> {
     map
 }
 
+#[cfg(unix)]
 #[interface(name = "org.mpris.MediaPlayer2.Player")]
 impl MprisPlayer {
     async fn next(&self) {
@@ -336,12 +352,14 @@ impl MprisPlayer {
     }
 }
 
+#[cfg(unix)]
 pub struct MprisServer {
     conn: Connection,
     state: Arc<RwLock<MprisSnapshot>>,
     last_emitted: MprisSnapshot,
 }
 
+#[cfg(unix)]
 impl MprisServer {
     pub async fn start(cmd_tx: mpsc::UnboundedSender<MprisCmd>) -> Option<Self> {
         let state = Arc::new(RwLock::new(MprisSnapshot::default()));
@@ -472,4 +490,16 @@ impl MprisServer {
             .await;
         }
     }
+}
+
+#[cfg(not(unix))]
+pub struct MprisServer;
+
+#[cfg(not(unix))]
+impl MprisServer {
+    pub async fn start(_cmd_tx: mpsc::UnboundedSender<MprisCmd>) -> Option<Self> {
+        None
+    }
+
+    pub async fn update(&mut self, _next: MprisSnapshot) {}
 }
